@@ -200,6 +200,7 @@
         host.innerHTML = '';
         host.hidden = true;
       }
+      latestCtx = null;
     }
 
     function hasPlayableVideo(ctx) {
@@ -590,7 +591,11 @@
         ? 'M1a 暂留 [VERIFY] 秒级跳转'
         : (ctx.course.pass_b_status === 'disabled' ? '已关闭视觉补核' : String(ctx.course.pass_b_status || ''));
 
-      const nextAssetKey = videoAvailable ? `${ctx.trackId}|${ctx.course.video_asset_id}` : '';
+      // Metadata can arrive after the first render or change on publication while
+      // the asset id stays the same. Both transitions require a fresh player.
+      const nextAssetKey = videoAvailable
+        ? JSON.stringify([ctx.trackId, ctx.course.video_asset_id, ctx.videoAsset || null])
+        : '';
       const needRemountPlayer = !host.querySelector?.('[data-stage-top]') || nextAssetKey !== currentAssetKey;
       const externalSlides = Boolean(ctx.slidesHost);
 
@@ -650,12 +655,20 @@
 
         currentAssetKey = nextAssetKey;
         const videoCol = host.querySelector?.('[data-video-col]');
-        if (videoAvailable && videoCol && global.StudyOnePlayer?.createLocalVideoPlayer) {
-          player = global.StudyOnePlayer.createLocalVideoPlayer({
+        const ytMeta = ctx.videoAsset?.youtube || null;
+        const hasAssetMeta = Boolean(['upload', 'linked', 'snapshot', 'youtube'].includes(ctx.videoAsset?.source_type) || ytMeta?.video_id);
+        const isYouTube = Boolean(ctx.videoAsset?.source_type === 'youtube' || ytMeta?.video_id);
+        if (videoAvailable && !hasAssetMeta && videoCol) {
+          videoCol.innerHTML = '<div class="s1-stage-empty">正在核对视频来源信息…</div>';
+        } else if (videoAvailable && videoCol && (isYouTube ? global.StudyOnePlayer?.createYouTubePlayer : global.StudyOnePlayer?.createLocalVideoPlayer)) {
+          const playerOpts = {
             onSelectChapter: ch => {
               if (typeof ch.index === 'number') callbacks.onJumpStep?.(ch.index);
             },
             onCheckpointQuiz: ch => {
+              callbacks.onCheckpointQuiz?.(ch);
+            },
+            onPractice: ch => {
               callbacks.onCheckpointQuiz?.(ch);
             },
             onCheckpointNext: ch => {
@@ -663,9 +676,18 @@
                 callbacks.onJumpStep?.(ch.index + 1, true);
               }
             },
-          });
+          };
+          player = isYouTube
+            ? global.StudyOnePlayer.createYouTubePlayer(playerOpts)
+            : global.StudyOnePlayer.createLocalVideoPlayer(playerOpts);
           player.setAutoPause(autoPause);
-          player.mount(videoCol, {
+          player.mount(videoCol, isYouTube ? {
+            video_id: ytMeta?.video_id || '',
+            embed_url: ytMeta?.embed_url || '',
+            canonical_url: ytMeta?.canonical_url || '',
+            title: ytMeta?.title || ctx.videoAsset?.display_name || 'YouTube 课程视频',
+            duration_s: ctx.videoAsset?.duration_s ?? null,
+          } : {
             streamUrl: assetStreamUrl(ctx.trackId, ctx.course.video_asset_id),
             duration_s: ctx.videoAsset?.duration_s ?? null,
             video_codec: ctx.videoAsset?.video_codec ?? null,

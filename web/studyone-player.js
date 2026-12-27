@@ -396,15 +396,326 @@
     };
   }
 
+  function parseYouTubeId(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    if (/^[A-Za-z0-9_-]{11}$/.test(text)) return text;
+    try {
+      const u = new URL(text);
+      const host = u.hostname.toLowerCase();
+      if (host === 'youtu.be') {
+        const id = u.pathname.replace(/^\/+/, '').split('/')[0];
+        return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : '';
+      }
+      if (host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'www.youtube-nocookie.com') {
+        const v = u.searchParams.get('v');
+        if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+        const m = u.pathname.match(/^\/(?:embed|shorts|live)\/([A-Za-z0-9_-]{11})(?:\/|$)/);
+        if (m) return m[1];
+      }
+    } catch { /* invalid URL */ }
+    return '';
+  }
+
+  let ytApiPromise = null;
+  function ensureYouTubeApi() {
+    if (global.YT && typeof global.YT.Player === 'function') {
+      return Promise.resolve(global.YT);
+    }
+    if (ytApiPromise) return ytApiPromise;
+    ytApiPromise = new Promise((resolve) => {
+      if (!global.document?.createElement) {
+        resolve(null);
+        return;
+      }
+      const prevReady = global.onYouTubeIframeAPIReady;
+      global.onYouTubeIframeAPIReady = () => {
+        if (typeof prevReady === 'function') prevReady();
+        resolve(global.YT || null);
+      };
+      const existing = global.document.querySelector?.('script[src*="youtube.com/iframe_api"]');
+      if (!existing) {
+        const script = global.document.createElement('script');
+        script.src = 'https://www.youtube.com/iframe_api';
+        script.async = true;
+        script.onerror = () => resolve(null);
+        (global.document.head || global.document.body || global.document.documentElement)?.appendChild?.(script);
+      }
+      setTimeout(() => resolve(global.YT?.Player ? global.YT : null), 6000);
+    });
+    return ytApiPromise;
+  }
+
+  function createYouTubePlayer(options = {}) {
+    const tracker = createAutoPauseTracker();
+    let container = null;
+    let iframeEl = null;
+    let ytPlayer = null;
+    let markerBar = null;
+    let bannerEl = null;
+    let pollTimer = null;
+    let chapters = [];
+    let activeChapterId = '';
+    let source = null;
+    let currentTimeFallback = 0;
+    let completedNextAction = null;
+
+    const timeListeners = [];
+    const endListeners = [];
+    const stateListeners = [];
+    const capabilities = Object.freeze({
+      canAutoPause: true,
+      canSeek: true,
+      canCaptureFrames: false,
+      platform: 'youtube',
+    });
+
+    function emitState(stateName) {
+      for (const cb of stateListeners) cb(stateName);
+    }
+
+    function cleanTitle(ch) {
+      return String(ch?.title || '').replace(/^[^·]*·\s*/, '') || '本段知识点';
+    }
+
+    function renderMarkers() {
+      if (!markerBar) return;
+      if (!chapters.length) {
+        markerBar.hidden = true;
+        markerBar.innerHTML = '';
+        return;
+      }
+      markerBar.hidden = false;
+      markerBar.innerHTML = chapters.map((ch, idx) => {
+        const start = Math.max(0, Number(ch.start_s || 0));
+        const end = Math.max(start, Number(ch.end_s || start));
+        const spanWeight = Math.max(1, end - start);
+        const cls = [
+          's1-player-marker',
+          ch.id === activeChapterId ? 'is-active' : '',
+          ch.done ? 'is-done' : '',
+        ].filter(Boolean).join(' ');
+        const tip = `${cleanTitle(ch)} ${formatClock(start)}–${formatClock(end)}`;
+        return `<button type="button" class="${cls}" data-ch-id="${esc(ch.id)}" data-ch-idx="${idx}" style="flex:${spanWeight.toFixed(2)} 1 0%" title="${esc(tip)}" aria-label="${esc(tip)}"></button>`;
+      }).join('');
+      Array.from(markerBar.querySelectorAll?.('[data-ch-id]') || []).forEach(btn => {
+        btn.addEventListener('click', () => {
+          const found = chapters.find(c => c.id === btn.dataset.chId);
+          if (!found) return;
+          seek(found.start_s);
+          options.onSelectChapter?.(found);
+        });
+      });
+    }
+
+    function hideCheckpointBanner() {
+      if (!bannerEl) return;
+      completedNextAction = null;
+      bannerEl.hidden = true;
+      bannerEl.innerHTML = '';
+    }
+
+    function showAutoPauseBanner(chapter) {
+      if (!bannerEl || !chapter) return;
+      bannerEl.hidden = false;
+      bannerEl.innerHTML = `
+        <span class="s1-autopause-text">「${esc(cleanTitle(chapter))}」讲完了</span>
+        <span class="s1-autopause-actions">
+          <button type="button" class="s1-btn s1-btn-primary s1-btn-sm" data-ap="practice">做随堂练习</button>
+          <button type="button" class="s1-btn s1-btn-sm" data-ap="continue">继续播放</button>
+          <button type="button" class="s1-btn s1-btn-sm" data-ap="replay">重播本段</button>
+        </span>
+      `;
+      bannerEl.querySelector('[data-ap="practice"]')?.addEventListener('click', () => {
+        options.onPractice?.(chapter);
+      });
+      bannerEl.querySelector('[data-ap="continue"]')?.addEventListener('click', () => {
+        hideCheckpointBanner();
+        play();
+      });
+      bannerEl.querySelector('[data-ap="replay"]')?.addEventListener('click', () => {
+        hideCheckpointBanner();
+        tracker.resetLatch(chapter.id);
+        seek(chapter.start_s);
+        play();
+      });
+    }
+
+    function showCompletedBanner(doneCount, totalCount, nextChapter, onNext) {
+      if (!bannerEl) return;
+      completedNextAction = typeof onNext === 'function' ? onNext : null;
+      bannerEl.hidden = false;
+      bannerEl.innerHTML = `
+        <span class="s1-autopause-text">已完成 ${Number(doneCount || 0)}/${Number(totalCount || 0)}</span>
+        <span class="s1-autopause-actions">
+          ${nextChapter ? '<button type="button" class="s1-btn s1-btn-primary s1-btn-sm" data-ap="next">继续下一个知识点</button>' : '<button type="button" class="s1-btn s1-btn-sm" data-ap="dismiss">收起</button>'}
+        </span>
+      `;
+      bannerEl.querySelector('[data-ap="next"]')?.addEventListener('click', () => {
+        hideCheckpointBanner();
+        if (completedNextAction) completedNextAction(nextChapter);
+      });
+      bannerEl.querySelector('[data-ap="dismiss"]')?.addEventListener('click', hideCheckpointBanner);
+    }
+
+    function tickTime() {
+      const now = getCurrentTime();
+      for (const cb of timeListeners) cb(now);
+      const hit = tracker.onTimeUpdate(now);
+      if (hit.shouldPause) {
+        pause();
+        showAutoPauseBanner(hit.chapter);
+        for (const cb of endListeners) cb(hit.chapter);
+      }
+    }
+
+    function stopPoll() {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function startPoll() {
+      stopPoll();
+      pollTimer = setInterval(tickTime, 250);
+    }
+
+    function mount(el, src = {}) {
+      destroy();
+      container = el;
+      source = src || {};
+      const videoId = parseYouTubeId(source.video_id || source.url || source.embed_url || '');
+      const iframeId = `s1-yt-frame-${Math.random().toString(36).slice(2, 8)}`;
+      const embedUrl = source.embed_url || (videoId
+        ? `https://www.youtube-nocookie.com/embed/${videoId}?enablejsapi=1&rel=0`
+        : '');
+      const watchUrl = source.canonical_url || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : '');
+      container.innerHTML = `
+        <div class="s1-player-wrap s1-player-youtube">
+          <div class="s1-player-video-box">
+            <iframe id="${esc(iframeId)}" class="s1-player-iframe" src="${esc(embedUrl)}"
+              title="${esc(source.title || 'YouTube 课程视频')}"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+          </div>
+          <div class="s1-player-markers" hidden></div>
+          <div class="s1-autopause-banner" id="s1-autopause-banner" hidden></div>
+          ${watchUrl ? `<div class="s1-player-yt-foot"><a class="s1-link" href="${esc(watchUrl)}" target="_blank" rel="noopener noreferrer">在 YouTube 打开原视频 ↗</a></div>` : ''}
+        </div>
+      `;
+      iframeEl = container.querySelector(`#${iframeId}`);
+      markerBar = container.querySelector('.s1-player-markers');
+      bannerEl = container.querySelector('.s1-autopause-banner');
+      renderMarkers();
+      if (videoId && iframeEl) {
+        void ensureYouTubeApi().then(YT => {
+          if (!YT?.Player || !iframeEl || !container) return;
+          try {
+            ytPlayer = new YT.Player(iframeId, {
+              events: {
+                onReady: () => emitState('ready'),
+                onStateChange: (ev) => {
+                  if (ev?.data === YT.PlayerState?.PLAYING) {
+                    emitState('playing');
+                    startPoll();
+                  } else if (ev?.data === YT.PlayerState?.PAUSED) {
+                    emitState('paused');
+                    stopPoll();
+                  } else if (ev?.data === YT.PlayerState?.ENDED) {
+                    emitState('ended');
+                    stopPoll();
+                  }
+                },
+              },
+            });
+          } catch { /* fallback to native iframe controls */ }
+        });
+      }
+      return { videoEl: iframeEl };
+    }
+
+    function play() {
+      try { ytPlayer?.playVideo?.(); } catch { /* ignore */ }
+    }
+
+    function pause() {
+      try { ytPlayer?.pauseVideo?.(); } catch { /* ignore */ }
+    }
+
+    function seek(seconds) {
+      const target = Math.max(0, Number(seconds || 0));
+      currentTimeFallback = target;
+      tracker.onSeek(target);
+      hideCheckpointBanner();
+      try { ytPlayer?.seekTo?.(target, true); } catch { /* ignore */ }
+      for (const cb of timeListeners) cb(target);
+    }
+
+    function getCurrentTime() {
+      try {
+        if (ytPlayer && typeof ytPlayer.getCurrentTime === 'function') {
+          const val = Number(ytPlayer.getCurrentTime());
+          if (Number.isFinite(val)) return val;
+        }
+      } catch { /* ignore */ }
+      return currentTimeFallback;
+    }
+
+    function setChapters(list, nextActiveId) {
+      chapters = Array.isArray(list) ? list : [];
+      activeChapterId = String(nextActiveId || '');
+      const active = chapters.find(c => c.id === activeChapterId) || null;
+      tracker.setChapter(active);
+      renderMarkers();
+    }
+
+    function setAutoPause(enabled) {
+      tracker.setEnabled(enabled);
+    }
+
+    function destroy() {
+      stopPoll();
+      try { ytPlayer?.destroy?.(); } catch { /* ignore */ }
+      ytPlayer = null;
+      if (container) container.innerHTML = '';
+      iframeEl = null;
+      markerBar = null;
+      bannerEl = null;
+      container = null;
+      source = null;
+    }
+
+    return {
+      capabilities,
+      mount,
+      play,
+      pause,
+      seek,
+      getCurrentTime,
+      setChapters,
+      setAutoPause,
+      showCompletedBanner,
+      hideCheckpointBanner,
+      onTimeUpdate(cb) { if (typeof cb === 'function') timeListeners.push(cb); },
+      onChapterEnd(cb) { if (typeof cb === 'function') endListeners.push(cb); },
+      onStateChange(cb) { if (typeof cb === 'function') stateListeners.push(cb); },
+      destroy,
+    };
+  }
+
   function createPlayer(type = 'local', options = {}) {
     if (type === 'local') return createLocalVideoPlayer(options);
+    if (type === 'youtube') return createYouTubePlayer(options);
     throw new Error(`暂不支持播放器类型：${type}`);
   }
 
   global.StudyOnePlayer = {
     formatClock,
+    parseYouTubeId,
     createAutoPauseTracker,
     createLocalVideoPlayer,
+    createYouTubePlayer,
     createPlayer,
   };
 })(globalThis);

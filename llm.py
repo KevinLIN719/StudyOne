@@ -170,6 +170,10 @@ def _save_settings(patch):
     if patch.get("vision_provider", "") not in ("", "api", "inherit", "app", "cli", "agy"):
         raise ValueError("视觉来源无效")
     cur = dict(_settings())
+    if "discussion_retitle" in patch:
+        if type(patch["discussion_retitle"]) is not bool:
+            raise ValueError("讨论主题重新总结开关必须为布尔值")
+        cur["discussion_retitle"] = patch["discussion_retitle"]
     if "authorized_course_roots" in patch:
         from course_tracks import validate_roots
         project = Path(_LEGACY_SETTINGS_PATH).resolve().parent
@@ -209,6 +213,11 @@ def authorized_course_roots():
     return [value for value in roots if isinstance(value, str)] if isinstance(roots, list) else []
 
 
+def discussion_preferences():
+    """First response is always titled; optional subsequent refresh is bounded."""
+    return {"retitle_interval": 4 if _settings().get("discussion_retitle") is True else 0}
+
+
 def mask_key(k):
     k = k or ""
     if len(k) <= 10:
@@ -231,6 +240,7 @@ def settings_info(*, include_course_roots=True):
     snap = snapshot()
     return {
         **({"authorized_course_roots": authorized_course_roots()} if include_course_roots else {}),
+        "discussion_retitle": s.get("discussion_retitle") is True,
         **{k: s.get(k, "") for k in _MODEL_FIELDS},
         "vision_provider": s.get("vision_provider", "api"),
         "vision_provider_source": "settings" if "vision_provider" in s else "default",

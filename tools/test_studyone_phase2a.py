@@ -284,7 +284,7 @@ class Phase2A(unittest.TestCase):
         self.assertEqual(status["status"], "draft_ready", status)
         self.assertEqual(status["pairing_status"], "duration_mismatch")
         draft = ingest.framework(self.track, "lecture-a", draft=True)
-        self.assertEqual(draft["pass_b_status"], "deferred_to_m1b")
+        self.assertEqual(draft["pass_b_status"], "skipped_unmatched")
         self.assertEqual({item["confidence"] for item in draft["evidence"].values()}, {"inferred", "manual", "verified"})
         self.assertIsNone(draft["nodes"][0]["video_span"])
 
@@ -383,7 +383,7 @@ class Phase2A(unittest.TestCase):
         pdf = self.pdf()["asset_id"]
         with self.assertRaises(media.CourseError) as raised:
             manager.submit(self.track, {"mode": "video_slides"}, self.config)
-        self.assertEqual(raised.exception.status, 501)
+        self.assertEqual(raised.exception.status, 400)
         entered, release = threading.Event(), threading.Event()
         queue_input = {"title": "Stack", "mode": "slides_only", "pdf_asset_id": pdf}
 
@@ -520,8 +520,7 @@ class Phase2A(unittest.TestCase):
                 self.assertEqual(old["pipeline"]["windows"], {"p0": "complete"})
 
                 with patch.object(llm, "chat", side_effect=generate) as model:
-                    joined = manager.submit(self.track, {**payload, "title": "CS2312_Lecture01",
-                                                          "enable_pass_b": False}, self.config)
+                    joined = manager.submit(self.track, {**payload, "title": "CS2312_Lecture01"}, self.config)
                     self.wait_for_ingest(manager)
                 self.assertEqual(joined["lec_id"], lid)
                 self.assertEqual(joined["checkpoint_key"], old["checkpoint_key"])
@@ -530,7 +529,7 @@ class Phase2A(unittest.TestCase):
                 self.assertEqual(finished["run_generation"], 2)
                 draft = ingest.framework(self.track, lid, draft=True)
                 self.assertEqual(draft["title"], "CS2312_Lecture01")
-                self.assertEqual(draft["pass_b_status"], "disabled")
+                self.assertEqual(draft["pass_b_status"], "skipped_unmatched")
                 self.assertEqual(model.call_count, 2)
                 for call in model.call_args_list:
                     model_input = json.loads(call.args[0][-1]["content"])

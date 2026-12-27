@@ -2869,6 +2869,8 @@ body {
 
 .s1-field-col > select,
 .s1-field-col > input[type="text"],
+.s1-field-col > input[type="url"],
+.s1-field-col > textarea,
 .s1-select-like-btn {
   width: 100%;
   height: 34px;
@@ -2880,6 +2882,20 @@ body {
   color: var(--s1-ink, #17181a);
   font: inherit;
   font-size: 12.5px;
+}
+
+.s1-field-col > textarea {
+  height: auto;
+  min-height: 76px;
+  padding: 7px 9px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.s1-field-col > input[type="url"]:focus-visible,
+.s1-field-col > textarea:focus-visible {
+  outline: 2px solid var(--s1-accent, #17181a);
+  outline-offset: 1px;
 }
 
 .s1-select-like-btn {
@@ -3373,6 +3389,65 @@ body {
   border-radius: 0;
   margin-bottom: 0;
   font-size: 13px;
+}
+
+.s1-player-iframe {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border: 0;
+  border-radius: 6px;
+  background: #000;
+  display: block;
+}
+
+.s1-player-yt-foot {
+  margin-top: 6px;
+  font-size: 12px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.s1-yt-supplement-stage {
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--s1-border);
+}
+
+.s1-yt-supplement-stage[hidden] {
+  display: none;
+}
+
+.s1-yt-sup-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+}
+
+.s1-yt-sup-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.s1-yt-sup-form input {
+  flex: 1 1 220px;
+  min-width: 160px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--s1-border);
+  border-radius: 6px;
+  background: var(--s1-bg);
+  color: var(--s1-ink);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.s1-yt-sup-link[hidden] {
+  display: none;
 }
 
 @media (max-width: 1120px) {

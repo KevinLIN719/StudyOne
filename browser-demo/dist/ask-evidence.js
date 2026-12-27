@@ -1,3 +1,9 @@
+/* The shared note renderer creates text nodes and uses untrusted KaTeX mode.
+   Markdown links/raw HTML stay literal, including during incomplete streams. */
+function renderDiscussionMarkup(root, value) {
+  if (typeof renderNoteMarkup === 'function') renderNoteMarkup(root, String(value || ''));
+  else { root.textContent = String(value || ''); if (typeof renderInlineMath === 'function') renderInlineMath(root); }
+}
 /* Preserve submitted source excerpts and distinguish cited from uncited inputs. */
 function askCitationState(record, paras) {
   const references = [...new Set([...String(record.a || '').matchAll(/\[\s*#(\d+)\s*\]|#(\d+)/g)].map(m=>Number(m[1] || m[2])))];
@@ -12,11 +18,25 @@ function renderAskAnswer(root, record) {
   const evidence = askCitationState(record,state.paras);
   const cited = new Set(evidence.cited);
   const body = document.createElement('div'); body.style.whiteSpace='pre-wrap';
-  body.innerHTML = escapeHtml(record.a || '').replace(/\[\s*#(\d+)\s*\]|#(\d+)/g, (m,x,y)=> {
-    const idx=Number(x || y);
-    return cited.has(idx) ? `<button class="cite" data-i="${idx}">第 ${idx} 段${evidence.legacy ? '（旧引用）' : ''}</button>`
-      : `<span class="err">${escapeHtml(m)}（来源未核实）</span>`;
-  });
+  renderDiscussionMarkup(body, record.a || '');
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT), nodes = [];
+  let node;
+  while ((node = walker.nextNode())) {
+    if (!node.parentElement.closest('pre,code,.katex,[data-reading-math]')) nodes.push(node);
+  }
+  for (const node of nodes) {
+    const value = node.nodeValue, pattern = /\[\s*#(\d+)\s*\]|#(\d+)/g;
+    const fragment = document.createDocumentFragment(); let start = 0, match;
+    while ((match = pattern.exec(value))) {
+      fragment.append(document.createTextNode(value.slice(start, match.index)));
+      const idx = Number(match[1] || match[2]);
+      const cite = document.createElement(cited.has(idx) ? 'button' : 'span');
+      cite.className = cited.has(idx) ? 'cite' : 'err'; cite.dataset.i = String(idx);
+      cite.textContent = cited.has(idx) ? `第 ${idx + 1} 段${evidence.legacy ? '（旧引用）' : ''}` : match[0] + '（来源未核实）';
+      fragment.append(cite); start = pattern.lastIndex;
+    }
+    if (start) { fragment.append(document.createTextNode(value.slice(start))); node.replaceWith(fragment); }
+  }
   root.appendChild(body);
   // Only jump when current paragraph text still matches the recorded excerpt.
   const canJump = source => state.paras[source.idx] && (evidence.legacy
@@ -37,8 +57,8 @@ function renderAskAnswer(root, record) {
     if (!group.length) continue;
     addText('h4',isCited ? (evidence.legacy ? '回答中的段号' : '回答实际引用') : (evidence.legacy ? '旧记录中的材料段号（当次输入未核实）' : '仅作为输入材料，未被回答引用'),drawer);
     for (const source of group) {
-      addText('p',`第 ${source.page} 页 · 第 ${source.idx} 段${source.truncated ? ` · 本次仅提供前${source.text.length}字符` : ''}`,drawer).className='hint';
-      const text=document.createElement('div');text.className='source-quote';text.innerHTML=formatMathText(source.text);drawer.appendChild(text);
+      addText('p',`第 ${source.page} 页 · 第 ${source.idx + 1} 段${source.truncated ? ` · 本次仅提供前${source.text.length}字符` : ''}`,drawer).className='hint';
+      const text=document.createElement('div');text.className='source-quote';renderDiscussionMarkup(text,source.text);drawer.appendChild(text);
       const jump=addText('button','核对原文',drawer);jump.disabled=!canJump(source);
       jump.onclick=()=>revealPara(source.idx);
     }
@@ -68,14 +88,14 @@ function renderAskReview(root,record,open=false) {
     for (const item of review.items) {
       add('p',item.claim,drawer);add('b',item.status,drawer);add('p',item.reason,drawer);
       if (item.quote) {
-        const quote=document.createElement('div');quote.innerHTML=formatMathText(item.quote);quote.className='source-quote';drawer.appendChild(quote);
+        const quote=document.createElement('div');renderDiscussionMarkup(quote,item.quote);quote.className='source-quote';drawer.appendChild(quote);
         const source=record.sources.find(s=>s.idx===item.idx);
-        const jump=add('button',`第 ${source ? source.page : '—'} 页 · 核对原文`,drawer);
+        const jump=add('button',`第 ${source ? source.page : '—'} 页 · 第 ${Number.isInteger(item.idx) ? item.idx + 1 : '—'} 段 · 核对原文`,drawer);
         jump.disabled=!source || !state.paras[item.idx] || !state.paras[item.idx].text.startsWith(source.text);
         jump.onclick=()=>revealPara(item.idx);
       }
     }
-    add('p',`模型：${review.meta.model}`,drawer).className='hint';root.appendChild(drawer);return;
+    add('p',`模型：${review.meta?.model || '未知'}`,drawer).className='hint';root.appendChild(drawer);return;
   }
   // Do not backfill legacy records; new answers include server-side verification.
 }

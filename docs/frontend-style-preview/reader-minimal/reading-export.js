@@ -34,13 +34,22 @@ function buildReadingExport(bundle) {
     text:`书签颜色 ${mark.color || '#ffffff'}`,
     refs:[source({page:mark.page,text:mark.text,idx:mark.idx})].filter(Boolean)
   })));
-  add('讨论记录',(bundle.asks || []).filter(ask=>!ask.pending).map(ask=>{
+  add('讨论记录',(bundle.asks || []).filter(ask=>!ask.pending && !ask.deleted && !ask.discussion_deleted).map(ask=>{
     const evidence=ask.evidence;
     const records=evidence ? evidence.sources.filter(s=>evidence.cited.includes(s.idx)) : ask.sources || [];
     const warnings=[];
     if (evidence?.legacy) warnings.push('旧记录的当次输入未核实，以下保留当前可用来源。');
     if (evidence?.invalid.length) warnings.push('来源未核实的段号：'+evidence.invalid.join('、'));
-    return {title:ask.q,text:[ask.a,...warnings].filter(Boolean).join('\n'),refs:records.map(s=>source(s)).filter(Boolean)};
+    const contextLines=[];
+    const dTitle = String(ask.discussion_title || '').trim();
+    const qText = String(ask.q || '').trim();
+    if (dTitle && dTitle !== qText) contextLines.push(`讨论主题：${dTitle}`);
+    if (Array.isArray(ask.images) && ask.images.length) {
+      contextLines.push(`附图上下文：本轮包含 ${ask.images.length} 张截图/图表`);
+    }
+    if (ask.bounds) contextLines.push(`选区坐标：${JSON.stringify(ask.bounds)}`);
+    const blockTitle = dTitle && dTitle !== qText ? `${dTitle} · ${qText}` : qText;
+    return {title:blockTitle,text:[...contextLines,ask.a,...warnings].filter(Boolean).join('\n'),refs:records.map(s=>source(s)).filter(Boolean)};
   }));
   add('图表解读',(bundle.figures || []).map(record=>({
     title:record.title,
@@ -141,10 +150,28 @@ const exportSave=document.createElement('button');exportSave.textContent='下载
 const exportActions=document.createElement('div');exportActions.style.cssText='display:flex;justify-content:flex-end;gap:8px;margin-top:16px';exportActions.append(exportCancel,exportSave);
 const exportSections=document.createElement('fieldset');
 exportSections.style.cssText='display:flex;flex-wrap:wrap;gap:6px 12px;border:1px solid #ccc;margin:14px 0';
+const exportFilterRow=document.createElement('label');
+exportFilterRow.style.cssText='display:flex;align-items:center;gap:6px;margin:8px 0 0;font-size:13px';
+const exportFilterOnly=document.createElement('input');
+exportFilterOnly.type='checkbox';
+const exportFilterLabel=document.createElement('span');
+exportFilterRow.append(exportFilterOnly, exportFilterLabel);
+exportFilterRow.hidden=true;
+let activeExportFilter=null;
+
 function currentExport(title,include){
-  return buildReadingExport({title,date:new Date().toLocaleString('zh-CN'),paras:state.paras,summary:state.summary,
-    notes:state.notes,bookmarks:readingBookmark.bookmarks,figures:figureRecords,entries:state.entries,include,
-    asks:state.asks.map(ask=>({...ask,evidence:askCitationState(ask,state.paras)}))});
+  const useFilter = Boolean(activeExportFilter?.active && exportFilterOnly.checked);
+  const allowed = useFilter ? new Set(activeExportFilter.matches.map(m => m.record)) : null;
+  const pick = arr => allowed ? (arr || []).filter(item => allowed.has(item)) : (arr || []);
+  const rawAsks = pick(state.asks).filter(ask => !ask.deleted && !ask.discussion_deleted);
+  return buildReadingExport({title,date:new Date().toLocaleString('zh-CN'),paras:state.paras,
+    summary:useFilter ? null : state.summary,
+    notes:pick(state.notes),
+    bookmarks:pick(readingBookmark.bookmarks),
+    figures:pick(figureRecords),
+    entries:pick(state.entries),
+    include,
+    asks:rawAsks.map(ask=>({...ask,evidence:askCitationState(ask,state.paras)}))});
 }
 function selectedExport(title){
   return currentExport(title,[...exportSections.querySelectorAll('input:checked')].map(input=>input.value));
@@ -173,10 +200,9 @@ function updateExportDrafts(){
     exportDrafts.appendChild(button);
   }
 }
-exportDialog.append(exportTitle,exportHint,exportFormat,exportSections,exportStatus,exportDrafts,exportActions);document.body.appendChild(exportDialog);
-exportButton.onclick=()=>{
+exportDialog.append(exportTitle,exportHint,exportFormat,exportFilterRow,exportSections,exportStatus,exportDrafts,exportActions);document.body.appendChild(exportDialog);
+function rebuildExportSections() {
   exportSections.replaceChildren();
-  updateExportDrafts();
   const {sections}=currentExport('');
   exportSections.onchange=()=>{
     const checked=new Set([...exportSections.querySelectorAll('input:checked')].map(input=>input.value));
@@ -190,6 +216,20 @@ exportButton.onclick=()=>{
   }
   if (!state.path || !state.paras.length) {exportStatus.textContent='请先打开一篇论文。';exportSave.disabled=true;}
   else exportSections.onchange();
+}
+exportFilterOnly.onchange = rebuildExportSections;
+exportButton.onclick=()=>{
+  activeExportFilter = typeof getNotebookFilterState === 'function' ? getNotebookFilterState() : null;
+  if (activeExportFilter?.active) {
+    exportFilterRow.hidden = false;
+    exportFilterOnly.checked = true;
+    exportFilterLabel.textContent = `仅导出当前笔记筛选结果（${activeExportFilter.matches.length} 条）`;
+  } else {
+    exportFilterRow.hidden = true;
+    exportFilterOnly.checked = false;
+  }
+  updateExportDrafts();
+  rebuildExportSections();
   exportDialog.showModal();
 };
 exportSave.onclick=()=>{

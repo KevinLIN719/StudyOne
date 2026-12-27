@@ -17,6 +17,9 @@
     failed: '失败',
     cancelled: '已取消',
     interrupted: '已中断',
+    cancelling: '取消中',
+    draft_ready: '待发布',
+    published: '已发布',
   };
   const THEMES = {
     white: { label: '经典白', bg: '#f4f4f4', paper: '#ffffff', ink: '#171717', muted: '#616161', line: '#dedede', soft: '#f1f1f1', hover: '#e5e5e5', dark: false },
@@ -121,16 +124,25 @@
   let taskFilter = 'all';
   let taskPollTimer = null;
   let taskBadgeEl = null;
+  let taskOffset = 0;
+  let taskHasMore = false;
+  let taskRequest = 0;
 
-  async function fetchTasks(workspace) {
-    const qs = workspace && workspace !== 'all' ? `?workspace=${encodeURIComponent(workspace)}` : '';
-    const data = await apiJson('/api/tasks' + qs);
+  async function fetchTasks(workspace, options = {}) {
+    const qs = ['scope=all', 'limit=50', 'offset=' + encodeURIComponent(options.offset || 0)];
+    if (workspace && workspace !== 'all') qs.push('workspace=' + encodeURIComponent(workspace));
+    if (options.activeOnly) qs.push('active=1');
+    const data = await apiJson('/api/tasks?' + qs.join('&'));
+    if (!options.activeOnly) taskHasMore = Boolean(data.has_more);
     return Array.isArray(data.tasks) ? data.tasks : [];
   }
 
-  async function cancelTask(taskId, workspace) {
-    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
-    return apiJson(`/api/tasks/${encodeURIComponent(taskId)}/cancel${qs}`, {
+  async function cancelTask(taskId, workspace, trackId, cancelUrl) {
+    const qs = [];
+    if (workspace) qs.push('workspace=' + encodeURIComponent(workspace));
+    if (trackId) qs.push('track=' + encodeURIComponent(trackId));
+    const supplied = typeof cancelUrl === 'string' && /^\/api\/(?:tasks\/[a-f0-9]+\/cancel\?|workspaces\/code\/tracks\/[a-z0-9_-]+\/lectures\/[a-z0-9_-]+\/cancel$)/.test(cancelUrl);
+    return apiJson(supplied ? cancelUrl : `/api/tasks/${encodeURIComponent(taskId)}/cancel?${qs.join('&')}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
@@ -174,6 +186,7 @@
     overlay.querySelectorAll('[data-ws-filter]').forEach(btn => {
       btn.addEventListener('click', () => {
         taskFilter = btn.dataset.wsFilter;
+        taskOffset = 0;
         overlay.querySelectorAll('[data-ws-filter]').forEach(b => {
           b.setAttribute('aria-pressed', String(b.dataset.wsFilter === taskFilter));
         });
@@ -186,21 +199,29 @@
   }
 
   async function refreshTaskDrawer() {
+    const request = ++taskRequest;
     const overlay = ensureTaskDrawer();
     if (!overlay) return;
     const statusEl = overlay.querySelector('#s1-task-status');
     const listEl = overlay.querySelector('#s1-task-list');
     statusEl.textContent = '正在读取任务…';
     try {
-      const allTasks = await fetchTasks('all');
-      updateTaskBadge(allTasks);
-      const visible = taskFilter === 'all' ? allTasks : allTasks.filter(t => t.workspace === taskFilter);
+      const allTasks = await fetchTasks(taskFilter, { offset: taskOffset });
+      if (request !== taskRequest) return;
+      const visible = allTasks;
       if (!visible.length) {
         statusEl.textContent = '当前筛选范围内没有后台任务。';
         listEl.innerHTML = '';
         return;
       }
       statusEl.textContent = `共 ${visible.length} 条记录（仅展示脱敏摘要，各工作区互不干扰）。`;
+      for (const [label, enabled, next] of [['上一页', taskOffset > 0, Math.max(0, taskOffset - 50)], ['下一页', taskHasMore, taskOffset + 50]]) {
+        const button = global.document.createElement('button');
+        button.type = 'button'; button.className = 's1-btn'; button.textContent = label;
+        button.disabled = !enabled;
+        button.addEventListener('click', () => { taskOffset = next; void refreshTaskDrawer(); });
+        statusEl.appendChild(button);
+      }
       listEl.innerHTML = visible.map(task => {
         const cancellable = task.status === 'queued' || task.status === 'running';
         return `<div class="s1-task-row" data-task-id="${escapeHtml(task.task_id)}">
@@ -214,8 +235,8 @@
             <span class="s1-muted">任务 ID：${escapeHtml(task.task_id)}${task.updated_at ? ' · ' + escapeHtml(formatTime(task.updated_at)) : ''}</span>
             ${task.error ? `<span class="s1-status-bad">${escapeHtml(task.error)}</span>` : ''}
           </div>
-          <div>${cancellable
-            ? `<button type="button" class="s1-btn" data-cancel-task="${escapeHtml(task.task_id)}" data-cancel-ws="${escapeHtml(task.workspace)}">取消任务</button>`
+          <div>${task.href ? `<a class="s1-btn" href="${escapeHtml(task.href)}">定位</a>` : ''}${cancellable
+            ? `<button type="button" class="s1-btn" data-cancel-task="${escapeHtml(task.task_id)}" data-cancel-ws="${escapeHtml(task.workspace)}" data-cancel-track="${escapeHtml(task.track_id || '')}" data-cancel-url="${escapeHtml(task.cancel_url || '')}">取消任务</button>`
             : ''}</div>
         </div>`;
       }).join('');
@@ -223,7 +244,7 @@
         btn.addEventListener('click', async () => {
           btn.disabled = true;
           try {
-            await cancelTask(btn.dataset.cancelTask, btn.dataset.cancelWs);
+            await cancelTask(btn.dataset.cancelTask, btn.dataset.cancelWs, btn.dataset.cancelTrack, btn.dataset.cancelUrl);
             await refreshTaskDrawer();
           } catch (err) {
             statusEl.textContent = '取消失败：' + (err.message || err);
@@ -237,6 +258,7 @@
   }
 
   function openTaskDrawer(defaultWs = 'all') {
+    taskOffset = 0;
     const overlay = ensureTaskDrawer();
     if (!overlay) return;
     taskFilter = ['literature', 'books', 'code'].includes(defaultWs) ? defaultWs : 'all';
@@ -481,7 +503,7 @@
     });
 
     const pollTasks = async () => {
-      try { updateTaskBadge(await fetchTasks('all')); }
+      try { updateTaskBadge(await fetchTasks('all', { activeOnly: true })); }
       catch { /* non-local or offline; keep badge quiet */ }
     };
     if (options.pollTasks !== false && typeof global.fetch === 'function') {

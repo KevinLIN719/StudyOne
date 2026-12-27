@@ -1,9 +1,11 @@
 """Independent and restartable Mode B/C course compilation."""
 from collections import deque
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -20,7 +22,8 @@ RETRYABLE = {"cancelled", "interrupted", "failed"}
 MATERIAL_FIELDS = ("mode", "pdf_asset_id", "transcript_asset_id", "video_asset_id", "page_range")
 CLOCK = r"\d{2,4}:[0-5]\d:[0-5]\d"
 SECTION = re.compile(rf"^## ({CLOCK})[–—-]({CLOCK})\s*·\s*(.*)$")
-SEGMENT = re.compile(rf"^\[({CLOCK})\]\s*(.*?)\s*<!--\s*segment_id=([^>\s]+)\s*-->\s*$")
+SEGMENT = re.compile(rf"^\[({CLOCK})\]\s*(.*?)\s*<!--\s*segment_id=([^>\s]+)"
+                     r"(?:\s+start_s=(\d+(?:\.\d+)?)\s+end_s=(\d+(?:\.\d+)?))?\s*-->\s*$")
 PAGE = re.compile(r"(人工指定|推测对应)\s+PDF\s+第\s*(\d+)\s*页")
 NODE_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
 
@@ -55,17 +58,28 @@ def transcript(text):
             if match[3] in seen:
                 raise CourseError("逐字稿 segment_id 重复")
             seen.add(match[3])
-            rows.append(dict(segment_id=match[3], start_s=seconds(match[1]), text=match[2],
+            start = float(match[4]) if match[4] else seconds(match[1])
+            end = float(match[5]) if match[5] else None
+            if not math.isfinite(start) or (end is not None and (not math.isfinite(end) or end < start)):
+                raise CourseError("逐字稿时间范围无效")
+            rows.append(dict(segment_id=match[3], start_s=start, explicit_end=end, text=match[2],
                              page=page, page_source=source, section_end=section_end))
     if not rows:
         raise CourseError("逐字稿中没有可识别的时间戳段落")
     rows.sort(key=lambda row: row["start_s"])
     for index, row in enumerate(rows):
         following = rows[index + 1]["start_s"] if index + 1 < len(rows) else material_end
+        explicit_end = row.pop("explicit_end")
         candidates = [value for value in (following, row.pop("section_end"))
                       if value is not None and value >= row["start_s"]]
-        row["end_s"] = min(candidates, default=row["start_s"])
-    return {"pdf_name": pdf_name, "material_end": material_end, "segments": rows}
+        row["end_s"] = explicit_end if explicit_end is not None else min(candidates, default=row["start_s"])
+    untimed = "时间来源：manual_untimed" in text.splitlines()
+    if untimed:
+        for row in rows:
+            row["start_s"] = row["end_s"] = None
+        material_end = None
+    return {"pdf_name": pdf_name, "material_end": material_end, "segments": rows,
+            **({"time_source": "manual_untimed"} if untimed else {})}
 
 
 def _fingerprint(value):
@@ -79,6 +93,19 @@ def _model_signature(config):
 
 def _lecture_material(inputs):
     return tuple(inputs.get(field) for field in MATERIAL_FIELDS)
+
+
+def _stage_dependencies(inputs, versions, text_sig, vision_sig):
+    """Secret-free dependency identities; each stage includes its upstream identity."""
+    assets = dict(versions)
+    video = inputs.get("video_asset_id")
+    asr = _fingerprint([video, assets.get(video), inputs.get("asr_language") or None,
+                        GENERATOR_VERSION]) if inputs.get("mode") == "video_slides" else None
+    prepare = _fingerprint([_lecture_material(inputs), versions, asr, GENERATOR_VERSION])
+    pass_a = _fingerprint([prepare, text_sig])
+    pass_b = _fingerprint([pass_a, inputs.get("enable_pass_b", True),
+                           vision_sig if video and inputs.get("enable_pass_b", True) else None])
+    return {"asr": asr, "prepare": prepare, "pass_a": pass_a, "pass_b": pass_b}
 
 
 def _matching_unpublished_lecture(track, inputs):
@@ -128,6 +155,36 @@ def _bridge_legacy_checkpoints(track, base, old, inputs, versions, target_key):
         logging.getLogger(__name__).warning("Legacy course checkpoint copy incomplete (%s)", type(exc).__name__)
 
 
+def _copy_reusable_stage_artifacts(track, base, src_key, dst_key, previous, current):
+    if not src_key or not dst_key or src_key == dst_key:
+        return
+    src = track.context.isolated(base / "checkpoints" / src_key)
+    dst = track.context.isolated(base / "checkpoints" / dst_key)
+    if not src.is_dir():
+        return
+    try:
+        same = lambda stage: bool(previous.get(stage)) and previous.get(stage) == current.get(stage)
+        names = ["asr_transcript.json"] if same("asr") else []
+        if same("prepare"):
+            names.append("prepared.json")
+        if same("pass_a"):
+            prepared = read_json(track.context.isolated(src / "prepared.json"))
+            if isinstance(prepared, list) and len(prepared) >= 4:
+                names.extend(f"{wkey}.json" for wkey, _ in prepared[3] if re.fullmatch(r"[tp][0-9]+", str(wkey)))
+        if same("pass_b"):
+            names.extend(["pass_b.json", "outline.json", "framework.json"])
+            names.extend(path.name for path in src.glob("ex_*.json"))
+        for name in names:
+            sfile = track.context.isolated(src / name)
+            dfile = track.context.isolated(dst / name)
+            if sfile.is_file() and not dfile.exists():
+                val = read_json(sfile)
+                if val is not None:
+                    atomic_json(dfile, val)
+    except OSError:
+        pass
+
+
 def _records(value, max_items, name):
     if not isinstance(value, list) or len(value) > max_items or any(not isinstance(item, dict) for item in value):
         raise CourseError(f"{name}结构无效")
@@ -157,7 +214,8 @@ def _span(refs, evidence, has_video):
     if not has_video:
         return None
     times = [(evidence[key]["start_s"], evidence[key]["end_s"]) for key in refs
-             if evidence[key]["kind"] == "transcript"]
+             if evidence[key]["kind"] == "transcript"
+             and evidence[key].get("start_s") is not None and evidence[key].get("end_s") is not None]
     return [min(start for start, _ in times), max(end for _, end in times)] if times else None
 
 
@@ -363,7 +421,8 @@ def confirm_framework(track, lec_id, payload):
         stage_title = text_field(payload.get("stage_title") or rec.get("stage_title") or "", 80) or _format_stage_title(stage)
         stage_reason = text_field(payload.get("stage_reason") or rec.get("stage_reason") or "", 300)
         evidence = draft["evidence"]
-        nodes = (_editor_nodes(payload["nodes"], evidence, bool(draft["video_asset_id"]))
+        nodes = (_editor_nodes(payload["nodes"], evidence,
+                               bool(draft["video_asset_id"] and draft.get("pairing_status") == "matched"))
                  if "nodes" in payload else draft["nodes"])
         prior_nodes = [row for row in graph["nodes"] if row["lec_id"] != lec_id]
         replaced = {node["node_id"] for node in graph["nodes"] if node["lec_id"] == lec_id}
@@ -404,6 +463,7 @@ class Run:
     lecture: str
     config: dict
     cancelled: threading.Event
+    vision_config: dict | None = None
     started: bool = False
 
 
@@ -430,6 +490,19 @@ class CourseIngestManager:
                 "can_retry": row["status"] in RETRYABLE}
 
     def submit(self, track, payload, config, *, retry=False):
+        config = deepcopy(config)
+        # Probe outside LOCK so capability checks cannot stall cancellation/other queues.
+        probe_inputs = payload
+        if retry and payload.get("lec_id"):
+            probe_inputs = read_json(track.lecture(payload["lec_id"]) / "manifest.json", {}).get("inputs", {})
+            token = text_field(payload.get("retry_token"), 120, required=True)
+            with LOCK:
+                existing = read_json(track.lecture(payload["lec_id"]) / "manifest.json", {})
+                if existing.get("retry_token") == token:
+                    return self.status(track, payload["lec_id"])
+        if probe_inputs.get("mode") == "video_slides" and probe_inputs.get("video_asset_id"):
+            from course_capture_worker import media_preflight, require_media_ready
+            _media_call(require_media_ready, media_preflight(require_asr=True))
         with LOCK:
             match_existing = not retry and "lec_id" not in payload
             lec_id = identifier(payload.get("lec_id", uuid4().hex))
@@ -455,30 +528,59 @@ class CourseIngestManager:
                     raise CourseError("讲次当前不可重试", 409, "retry_unavailable")
                 payload = old["inputs"]
             mode = payload.get("mode")
-            if mode == "video_slides":
-                raise CourseError("本地视频转录随 M1b 上线", 501, "deferred_to_m1b")
-            if mode not in ("transcript_slides", "slides_only"):
+            if mode not in ("video_slides", "transcript_slides", "slides_only"):
                 raise CourseError("课程导入模式无效")
-            assets = [track.asset(payload.get("pdf_asset_id"), "pdf")]
+            pdf_aid = payload.get("pdf_asset_id")
+            assets = []
+            if mode == "slides_only" or pdf_aid is not None:
+                assets.append(track.asset(pdf_aid, "pdf"))
             transcription, video = payload.get("transcript_asset_id"), payload.get("video_asset_id")
-            if mode == "transcript_slides":
+            if mode == "video_slides":
+                if transcription is not None:
+                    raise CourseError("本地视频自动转录模式无需提供逐字稿")
+                if not video:
+                    raise CourseError("本地视频自动转录模式必须提供本地录像")
+                with track.resolve_track_asset(video, "video") as (row, _):
+                    if row.get("source_type") == "youtube":
+                        raise CourseError("YouTube 视频请使用 YouTube 字幕导入模式")
+                    assets.append(row)
+            elif mode == "transcript_slides":
                 assets.append(track.asset(transcription, "transcript"))
                 if video is not None:
                     with track.resolve_track_asset(video, "video") as (row, _):
                         assets.append(row)
             elif transcription is not None or video is not None:
                 raise CourseError("纯课件模式仅接受 PDF")
+            asr_lang = payload.get("asr_language")
+            if asr_lang not in (None, "", "en", "zh", "yue"):
+                raise CourseError("不支持的转录语言")
+            asr_lang = asr_lang or None
             pages = payload.get("page_range")
             if pages is not None and (not isinstance(pages, list) or len(pages) != 2
                                       or any(type(p) is not int for p in pages)
                                       or not 1 <= pages[0] <= pages[1]):
-                raise CourseError("PDF 页范围无效")
+                raise CourseError("PDF 页范围须同时填写起止页，且从第 1 页起按顺序填写", 400, "page_range_invalid")
+            if pages is not None:
+                if not pdf_aid:
+                    raise CourseError("指定页范围前请先选取 PDF", 400, "page_range_requires_pdf")
+                with track.resolve_track_asset(pdf_aid, "pdf") as (_, file):
+                    with m1_parse.pymupdf.open(file.name) as document:
+                        total_pages = document.page_count
+                if pages[1] > total_pages:
+                    raise CourseError(f"PDF 页范围越界，课件共 {total_pages} 页", 400, "page_range_out_of_bounds")
             enabled = payload.get("enable_pass_b", True)
             if type(enabled) is not bool:
                 raise CourseError("视觉补核配置无效")
             title = text_field(payload.get("title"), 200, required=True)
             inputs = dict(lec_id=lec_id, mode=mode, title=title, page_range=pages, enable_pass_b=enabled,
-                          pdf_asset_id=assets[0]["asset_id"], transcript_asset_id=transcription, video_asset_id=video)
+                          pdf_asset_id=pdf_aid, transcript_asset_id=transcription, video_asset_id=video,
+                          **({"asr_language": asr_lang} if asr_lang else {}))
+            text_cfg = deepcopy(config.get("text") or {})
+            vision_cfg = deepcopy(config.get("vision") or {})
+            signature = _model_signature(text_cfg)
+            vision_sig = _model_signature(vision_cfg)
+            versions = [(asset["asset_id"], asset["asset_version"]) for asset in assets]
+            dependencies = _stage_dependencies(inputs, versions, signature, vision_sig)
             if match_existing:
                 match = _matching_unpublished_lecture(track, inputs)
                 if match is not None:
@@ -486,7 +588,20 @@ class CourseIngestManager:
                     key = (track.track_id, lec_id)
                     if key in self.jobs or match["status"] in ACTIVE:
                         raise CourseError("此讲次已有运行中的任务", 409, "ingest_active")
-                    if match["status"] == "draft_ready":
+                    m_in = match.get("inputs") or {}
+                    same_opts = match.get("checkpoint_dependencies") == dependencies
+                    if match["status"] == "draft_ready" and same_opts:
+                        if title != match.get("title"):
+                            m_base = track.lecture(lec_id)
+                            atomic_json(m_base / "manifest.json", {
+                                **match,
+                                "title": title,
+                                "inputs": {**m_in, "title": title},
+                            })
+                            dv = match.get("draft_version")
+                            dfile = m_base / "drafts" / dv / "framework.json" if dv else None
+                            if dfile and dfile.is_file():
+                                atomic_json(dfile, {**read_json(dfile, {}), "title": title})
                         return self.status(track, lec_id)
                     base = track.lecture(lec_id)
                     old = match
@@ -494,19 +609,37 @@ class CourseIngestManager:
             if len(self.pending) >= 4:
                 raise CourseError("课程导入队列已满", 429, "ingest_queue_full")
             revision = config["revision"]
-            versions = [(asset["asset_id"], asset["asset_version"]) for asset in assets]
-            signature = _model_signature(config["text"])
             previous_inputs = old.get("inputs", {})
-            checkpoint_options = {"title": title, "enable_pass_b": enabled}
-            if _lecture_material(previous_inputs) == _lecture_material(inputs):
-                # Preserve the original key for historical on-disk checkpoints, even after a rename.
-                checkpoint_options = old.get("checkpoint_options", {
-                    field: previous_inputs.get(field, default) for field, default in checkpoint_options.items()
-                })
+            same_material = _lecture_material(previous_inputs) == _lecture_material(inputs)
+            prev_opts = old.get("checkpoint_options") or {}
+            pinned_title = prev_opts.get("title", previous_inputs.get("title", title)) if same_material else title
+            checkpoint_options = {"title": pinned_title, "enable_pass_b": enabled}
             checkpoint_inputs = {**inputs, **checkpoint_options}
-            checkpoint = _fingerprint([versions, checkpoint_inputs, signature, GENERATOR_VERSION])
+            checkpoint = _fingerprint([lec_id, dependencies, GENERATOR_VERSION])
             if old.get("status") in RETRYABLE or regen_scope == "exercises":
                 _bridge_legacy_checkpoints(track, base, old, checkpoint_inputs, versions, checkpoint)
+            previous_dependencies = old.get("checkpoint_dependencies") or {}
+            if not previous_dependencies and old.get("checkpoint_model_sig"):
+                # Earlier stable checkpoints encoded asset versions in the key. Validate that
+                # identity before migrating, so a changed asset cannot inherit old windows.
+                prior_inputs = {**previous_inputs, **(old.get("checkpoint_options") or {})}
+                prior_sig = old["checkpoint_model_sig"]
+                prior_vision = old.get("checkpoint_vision_sig") or _model_signature({})
+                prior_key_parts = [versions, prior_inputs, prior_sig, GENERATOR_VERSION]
+                known_keys = {_fingerprint(prior_key_parts), _fingerprint([*prior_key_parts, prior_vision])}
+                if (old.get("checkpoint_key") in known_keys
+                        and not any(a.get("kind") == "transcript" and a.get("source_type") == "youtube"
+                                    for a in assets)):
+                    previous_dependencies = _stage_dependencies(prior_inputs, versions, prior_sig, prior_vision)
+            if old.get("checkpoint_key") and old.get("checkpoint_key") != checkpoint:
+                _copy_reusable_stage_artifacts(
+                    track,
+                    base,
+                    old.get("checkpoint_key"),
+                    checkpoint,
+                    previous_dependencies,
+                    dependencies,
+                )
             if regen_scope == "exercises":
                 ckpt_dir = track.context.isolated(base / "checkpoints" / checkpoint)
                 if ckpt_dir.is_dir():
@@ -516,13 +649,15 @@ class CourseIngestManager:
             manifest = {**old, "track_id": track.track_id, "lec_id": lec_id, "title": title, "inputs": inputs,
                         "asset_ids": list(dict.fromkeys([*old.get("asset_ids", []),
                                                         *(a["asset_id"] for a in assets)])),
-                        "config_revision": revision, "pass_b_status": "deferred_to_m1b" if enabled else "disabled",
+                        "config_revision": revision, "pass_b_status": "pending" if enabled else "disabled",
                         "checkpoint_key": checkpoint, "checkpoint_model_sig": signature,
+                        "checkpoint_vision_sig": vision_sig,
+                         "checkpoint_dependencies": dependencies,
                         "checkpoint_options": checkpoint_options,
                         "run_generation": old.get("run_generation", 0) + 1,
-                        "status": "queued", "retry_token": token, "error": None}
+                         "status": "queued", "retry_token": token, "error": None, "error_code": None}
             atomic_json(base / "manifest.json", manifest)
-            run = Run(track, lec_id, dict(config["text"]), threading.Event())
+            run = Run(track, lec_id, text_cfg, threading.Event(), vision_config=vision_cfg)
             self.jobs[key] = run
             self.pending.append(run)
             self.changed.notify_all()
@@ -571,7 +706,12 @@ class CourseIngestManager:
                         state = read_json(path.parent / "pipeline_state.json", {})
                         stage = state.get("stage") if state.get("checkpoint_key") == current["checkpoint_key"] else None
                         message = _safe_error_message(exc, stage=stage)
-                        atomic_json(path, {**current, "status": "failed", "error": message})
+                        if stage == "pass_b":
+                            state["pass_b_status"] = "failed"
+                            current["pass_b_status"] = "failed"
+                            atomic_json(path.parent / "pipeline_state.json", state)
+                        atomic_json(path, {**current, "status": "failed", "error": message,
+                                           "error_code": getattr(exc, "code", "course_generation_failed")})
             finally:
                 llm._TASK_CANCEL.reset(token)
                 with self.changed:
@@ -588,6 +728,8 @@ def _safe_error_message(exc, stage=None):
     if isinstance(exc, CourseError):
         return str(exc)
     text = str(exc).lower()
+    if stage == "transcribe":
+        return "本机媒体转录失败，已保留断点；请检查媒体运行环境、GPU 状态与视频格式，或改用逐字稿导入"
     if any(k in text for k in ("timeout", "timed out", "超时")):
         label = {"pass_a": "分窗提取", "pass_c_outline": "知识框架编排",
                  "pass_c_exercises": "节点练习题生成", "pass_c": "知识框架编排"}.get(stage, "课程生成")
@@ -600,6 +742,21 @@ def _safe_error_message(exc, stage=None):
     if any(k in text for k in ("connection", "network", "eof", "reset", "refused", "dns", "ssl", "socket")):
         return "模型网络连接中断，已完成窗口已保留，请稍后点击「断点重试」"
     return "课程生成失败（模型调用异常），已完成窗口已保留，请检查模型状态后重试"
+
+
+def _media_call(callback, *args, **kwargs):
+    """Translate only worker failures; model transport exceptions retain their own meaning."""
+    try:
+        return callback(*args, **kwargs)
+    except (RuntimeError, OSError, ValueError) as exc:
+        code = getattr(exc, "code", str(exc).split(":", 1)[0])
+        missing = code in {"python_missing", "decode_missing", "asr_missing", "weights_missing",
+                           "device_missing", "probe_timeout", "probe_failed", "worker_start_failed",
+                           "media_environment_missing"}
+        raise CourseError("本机媒体运行环境未就绪；请检查媒体诊断或改用逐字稿/纯课件导入"
+                          if missing else "本机媒体处理失败；请检查媒体环境、GPU 状态与视频格式后重试",
+                          503 if missing else 422,
+                          "media_environment_missing" if missing else "media_processing_failed") from None
 
 
 def _model(config, instruction, data, *, max_tokens, timeout=180):
@@ -616,54 +773,109 @@ def _model(config, instruction, data, *, max_tokens, timeout=180):
     raise CourseError("课程模型未返回有效 JSON 对象")
 
 
-def _prepare(track, row):
+def _prepare(track, row, *, cancel=None, checkpoints=None, status_path=None):
     lec_id, inputs = row["lec_id"], row["inputs"]
-    pdf_key = inputs["pdf_asset_id"]
-    with track.resolve_track_asset(pdf_key, "pdf") as (pdf, file):
-        with m1_parse.pymupdf.open(file.name) as document:
-            total = document.page_count
-        parsed = m1_parse.parse_pdf(file.name)
-    first, last = inputs["page_range"] or [1, total]
-    if last > total:
-        raise CourseError("选定 PDF 页范围越界")
-    blocks = {page: [] for page in range(first, last + 1)}
-    for para in parsed:
-        page = para["page"]
-        if page in blocks:
-            blocks[page].append(para["text"])
-    slides = [_evidence(lec_id, pdf, "slide", "\n".join(lines), page=page, confidence="verified")
-              for page, lines in blocks.items()]
+    pdf_key = inputs.get("pdf_asset_id")
+    pdf = None
+    total = 0
+    slides = []
+    if pdf_key:
+        with track.resolve_track_asset(pdf_key, "pdf") as (pdf, file):
+            with m1_parse.pymupdf.open(file.name) as document:
+                total = document.page_count
+            parsed = m1_parse.parse_pdf(file.name)
+        first, last = inputs["page_range"] or [1, total]
+        if last > total:
+            raise CourseError("选定 PDF 页范围越界")
+        blocks = {page: [] for page in range(first, last + 1)}
+        for para in parsed:
+            page = para["page"]
+            if page in blocks:
+                blocks[page].append(para["text"])
+        slides = [_evidence(lec_id, pdf, "slide", "\n".join(lines), page=page, confidence="verified")
+                  for page, lines in blocks.items()]
     audio = {"pdf_name": None, "material_end": None, "segments": []}
     oral = []
     notes = []
     pairing = "unverified"
-    if inputs["mode"] == "transcript_slides":
+    if inputs["mode"] == "video_slides":
+        import course_asr_worker
+        asr_cache_path = (checkpoints / "asr_transcript.json") if checkpoints else None
+        asr_res = read_json(asr_cache_path) if asr_cache_path else None
+        video_row = track.asset(inputs["video_asset_id"], "video")
+        if asr_res is None:
+            if status_path is not None:
+                _set_stage(status_path, {"checkpoint_key": row.get("checkpoint_key"), "windows": {}},
+                           "transcribe", "正在使用本机 GPU 转录视频", 1)
+            with track.resolve_track_asset(inputs["video_asset_id"], "video") as (video_row, file):
+                asr_res = _media_call(course_asr_worker.transcribe,
+                    file, cancel=cancel, language=inputs.get("asr_language"))
+            if cancel and cancel.is_set():
+                return audio, slides, oral, [], pairing, notes
+            if asr_cache_path is not None:
+                atomic_json(asr_cache_path, asr_res)
+        segs = []
+        for idx, seg in enumerate(asr_res.get("segments") or [], start=1):
+            txt = str(seg.get("text") or "").strip()
+            if not txt:
+                continue
+            start_s = max(0, int(float(seg.get("start_s") or 0)))
+            end_s = max(start_s, int(float(seg.get("end_s") or start_s)))
+            segs.append(dict(segment_id=f"asr-{idx:04d}", start_s=start_s, end_s=end_s,
+                             text=txt, page=None, page_source="none"))
+        if not segs:
+            raise CourseError("本地视频未转录出有效语音内容")
+        audio = {"pdf_name": None, "material_end": asr_res.get("duration_s"), "segments": segs}
+        oral = [_evidence(lec_id, video_row, "transcript", seg["text"], segment_id=seg["segment_id"],
+                          start_s=seg["start_s"], end_s=seg["end_s"], page_hint=None,
+                          confidence="verified") for seg in segs]
+        pairing = "matched"
+    elif inputs["mode"] == "transcript_slides":
         with track.resolve_track_asset(inputs["transcript_asset_id"], "transcript") as (asset, file):
             audio = transcript(file.read().decode("utf-8-sig"))
-        valid = all(seg["page"] is None or seg["page"] <= total for seg in audio["segments"])
+        valid = (not total) or all(seg["page"] is None or seg["page"] <= total for seg in audio["segments"])
         if not valid:
             notes.append("部分逐字稿页码超出所选 PDF 的总页数")
         duration = None
+        video_is_youtube = False
+        same_youtube_video = False
         if inputs["video_asset_id"]:
             with track.resolve_track_asset(inputs["video_asset_id"], "video") as (video, _):
-                duration = video["duration_s"]
+                duration = video.get("duration_s")
+                video_is_youtube = video.get("source_type") == "youtube"
+                same_youtube_video = ((asset.get("youtube") or {}).get("video_id")
+                                      == (video.get("youtube") or {}).get("video_id"))
         end = audio["material_end"]
-        if audio["pdf_name"] and audio["pdf_name"].casefold() != pdf["source_name"].casefold():
+        yt_time_source = (asset.get("youtube") or {}).get("time_source") or audio.get("time_source")
+        if yt_time_source == "manual_untimed":
+            for seg in audio["segments"]:
+                seg["start_s"] = seg["end_s"] = None
+            audio["material_end"] = None
+            pairing = "untimed_transcript"
+            notes.append("手填字幕缺少真实时间戳，仅供内容学习，已禁用精确视频跳转与到点自动暂停")
+        elif video_is_youtube and not same_youtube_video:
+            pairing = "video_id_mismatch"
+            notes.append("字幕来源与所选 YouTube 视频 ID 不同，已禁用精确视频联动")
+        elif pdf and audio["pdf_name"] and audio["pdf_name"].casefold() != pdf["source_name"].casefold():
             pairing = "pdf_name_mismatch"
             notes.append("逐字稿记录的 PDF 名称与所选文件不同")
         elif duration and end and abs(duration - end) > max(15, duration * .02):
             pairing = "duration_mismatch"
             notes.append("逐字稿时间范围与录像时长不同")
-        elif valid and audio["pdf_name"] and duration and end:
+        elif (valid and audio["pdf_name"] and duration and end) or (
+            video_is_youtube and not pdf and yt_time_source in ("youtube_captions", "manual_timestamped")
+        ):
             pairing = "matched"
         else:
             notes.append("缺少用于核验配对的元数据")
         oral = [_evidence(lec_id, asset, "transcript", seg["text"], segment_id=seg["segment_id"],
                           start_s=seg["start_s"], end_s=seg["end_s"], page_hint=seg["page"],
+                           time_source=yt_time_source or "transcript_timestamped",
                           confidence=seg["page_source"]) for seg in audio["segments"]]
     windows = {}
-    for item in oral:
-        windows.setdefault(item["start_s"] // 720, []).append(item)
+    for index, item in enumerate(oral):
+        window = item["start_s"] // 720 if item["start_s"] is not None else index // 100
+        windows.setdefault(window, []).append(item)
     if windows:
         aligned = []
         for index, items in sorted(windows.items()):
@@ -856,6 +1068,160 @@ def _compile_framework(run, units, evidence, has_video, checkpoints, status_path
     return nodes, _validate_graph(nodes, outline["edges"])
 
 
+def _run_pass_b(run, row, base, checkpoints, status_path, status, evidence, units, verify, *, pairing="matched"):
+    if not row["inputs"].get("enable_pass_b", True):
+        return "disabled"
+    if pairing != "matched":
+        return "skipped_unmatched"
+    video_aid = row["inputs"].get("video_asset_id")
+    if not video_aid:
+        return "skipped_no_video"
+    video_meta = run.track.asset(video_aid, "video")
+    if video_meta.get("source_type") == "youtube":
+        return "skipped_remote_video"
+    if not verify:
+        return "skipped_no_verify"
+
+    cache_path = checkpoints / "pass_b.json"
+    cached = read_json(cache_path)
+    if isinstance(cached, dict):
+        for ev in cached.get("keyframe_evidence") or []:
+            evidence[ev["evidence_id"]] = ev
+        for unit in cached.get("extra_units") or []:
+            units.append(unit)
+        return cached.get("status") or "completed"
+
+    timestamps = []
+    seen_ts = set()
+    for item in verify:
+        for eid in item.get("evidence_ids") or []:
+            ev = evidence.get(eid)
+            if ev and ev.get("start_s") is not None:
+                ts = max(0.0, float(ev["start_s"]))
+                bucket = int(ts // 5)
+                if bucket not in seen_ts:
+                    seen_ts.add(bucket)
+                    timestamps.append(ts)
+                    break
+        if len(timestamps) >= 8:
+            break
+    if not timestamps:
+        return "skipped_no_timestamps"
+
+    _set_stage(status_path, status, "pass_b", "正在截取关键帧并进行视觉核对", len(timestamps))
+    vision_cfg = getattr(run, "vision_config", None) or {}
+    vision_ready = bool(
+        vision_cfg.get("provider")
+        or (vision_cfg.get("key") and vision_cfg.get("model"))
+        or (vision_cfg.get("model") and not vision_cfg.get("base"))
+    )
+    if not vision_ready:
+        raise CourseError(
+            "未配置可用的视觉模型通道；请在设置中心配置视觉模型，或在「更多选项」中关闭「用关键帧核对课件」后重试",
+            400,
+            "vision_not_configured",
+        )
+
+    import base64
+    import course_capture_worker
+
+    with run.track.resolve_track_asset(video_aid, "video") as (vrow, file):
+        captured = _media_call(course_capture_worker.run_worker,
+            file, {"timestamps": timestamps}, cancel=run.cancelled, timeout=180)
+    if run.cancelled.is_set():
+        return "cancelled"
+
+    frames_dir = base / "frames"
+    frame_ver = hashlib.sha256(
+        f"{row.get('checkpoint_key', '')}:{row.get('run_generation', 1)}".encode("utf-8")
+    ).hexdigest()[:12]
+    kf_evidence = []
+    image_blocks = []
+    pending_pngs = []
+    for idx, frame in enumerate(captured.get("frames") or [], start=1):
+        b64 = str(frame.get("png_base64") or "")
+        if not b64:
+            continue
+        fname = f"frame_{frame_ver}_{idx:02d}.png"
+        png_bytes = base64.b64decode(b64)
+        pending_pngs.append((fname, png_bytes))
+        actual = frame.get("actual_s")
+        actual_s = float(actual if actual is not None else frame.get("requested_s", 0.0))
+        ev_id = f"{run.lecture}:kf:{frame_ver}:{idx:02d}"
+        ev = {
+            "evidence_id": ev_id,
+            "kind": "keyframe",
+            "asset_id": video_aid,
+            "asset_version": vrow.get("asset_version", ""),
+            "frame_version": frame_ver,
+            "frame_name": fname,
+            "timestamp_s": actual_s,
+            "text": f"视频关键帧 {fname} ({actual_s}s)",
+            "confidence": "verified",
+        }
+        kf_evidence.append(ev)
+        image_blocks.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
+
+    if not kf_evidence:
+        return "skipped_no_frames"
+
+    prompt_text = (
+        "结合附带的课程视频关键帧画面，核对以下待核对事项（板书、代码演示或图表细节）。"
+        "严格返回 JSON：{\"verified_units\": [{\"title\": \"...\", \"text\": \"...\", "
+        "\"source\": \"slide_text|teacher_oral\", \"evidence_ids\": [\"...\"]}]}。"
+        "每条核对结论必须明确引用对应的关键帧或原始证据 ID，仅保留画面中清晰可见的事实，严禁编造。\n\n"
+        + json.dumps({
+            "verify_points": verify[:8],
+            "keyframes": [{k: ev[k] for k in ("evidence_id", "frame_name", "timestamp_s")} for ev in kf_evidence],
+        }, ensure_ascii=False)
+    )
+    messages = [
+        {"role": "system", "content": "你是严谨的课程视频关键帧视觉核对助手，只输出合法 JSON。"},
+        {"role": "user", "content": [{"type": "text", "text": prompt_text}, *image_blocks]},
+    ]
+    raw_reply, _usage = llm.chat(messages, cfg=vision_cfg, json_mode=True, max_tokens=2000, timeout=180)
+    parsed_v = json.loads(raw_reply) if isinstance(raw_reply, str) else (raw_reply or {})
+    if run.cancelled.is_set():
+        return "cancelled"
+    valid_ids = set(evidence) | {ev["evidence_id"] for ev in kf_evidence}
+    extra_units = []
+    for unit in _records(parsed_v.get("verified_units") or [], 12, "视觉核对单元"):
+        src = unit.get("source") if unit.get("source") in ("slide_text", "teacher_oral", "exam_notice") else "slide_text"
+        raw_eids = unit.get("evidence_ids")
+        if not isinstance(raw_eids, list) or not raw_eids:
+            continue
+        refs = [eid for eid in _strings(raw_eids, 16, 80) if eid in valid_ids]
+        if not refs:
+            continue
+        extra_units.append(dict(
+            title=text_field(unit.get("title"), 200, required=True),
+            text=text_field(unit.get("text"), 6000, required=True),
+            source=src,
+            evidence_ids=list(dict.fromkeys(refs)),
+        ))
+    # Persist PNG frames only after vision verification succeeds to avoid orphan frames on failure.
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    for fname, png_bytes in pending_pngs:
+        destination = run.track.context.isolated(frames_dir / fname)
+        if destination.exists():
+            if destination.read_bytes() != png_bytes:
+                raise CourseError("关键帧版本已存在且内容不同", 409, "frame_version_conflict")
+        else:
+            with destination.open("xb") as file:
+                file.write(png_bytes)
+    for ev in kf_evidence:
+        evidence[ev["evidence_id"]] = ev
+    units.extend(extra_units)
+    status["stage_progress"]["done"] = len(timestamps)
+    atomic_json(status_path, status)
+    atomic_json(cache_path, {
+        "status": "completed",
+        "keyframe_evidence": kf_evidence,
+        "extra_units": extra_units,
+    })
+    return "completed"
+
+
 def _build(run, row):
     track = run.track
     base = track.lecture(run.lecture)
@@ -867,7 +1233,7 @@ def _build(run, row):
     if parsed is None:
         _set_stage(status_path, {"checkpoint_key": row["checkpoint_key"], "windows": {}},
                    "prepare", "正在解析课件与逐字稿", 1)
-        parsed = _prepare(track, row)
+        parsed = _prepare(track, row, cancel=run.cancelled, checkpoints=checkpoints, status_path=status_path)
         if run.cancelled.is_set():
             return
         atomic_json(prepared, parsed)
@@ -935,6 +1301,15 @@ def _build(run, row):
     verify = [item for result in extracted for item in result["verify_points"]]
     if not units:
         raise CourseError("参考材料未生成有效知识单元")
+    pass_b_status = _run_pass_b(run, row, base, checkpoints, status_path, status, evidence, units, verify,
+                                pairing=pairing)
+    status["pass_b_status"] = pass_b_status
+    atomic_json(status_path, status)
+    with LOCK:
+        current = read_json(manifest)
+        atomic_json(manifest, {**current, "pass_b_status": pass_b_status})
+    if run.cancelled.is_set():
+        return
     artifact = checkpoints / "framework.json"
     draft = read_json(artifact)
     if draft is None:
@@ -959,17 +1334,18 @@ def _build(run, row):
                      recommended_stage_id=stage_meta.get("recommended_stage_id"),
                      recommended_stage_title=stage_meta.get("recommended_stage_title"),
                      stage_reason=stage_meta.get("stage_reason"),
-                     pass_b_status=row["pass_b_status"], pairing_status=pairing, pairing_notes=notes,
+                     pass_b_status=pass_b_status, pairing_status=pairing, pairing_notes=notes,
                      pdf_asset_id=row["inputs"]["pdf_asset_id"], video_asset_id=row["inputs"]["video_asset_id"])
         atomic_json(artifact, draft)
     with LOCK:
         if run.cancelled.is_set():
             return
         version = draft["draft_version"]
+        final_pass_b = pass_b_status
         atomic_json(base / "drafts" / version / "framework.json", {
-            **draft, "title": row["title"], "pass_b_status": row["pass_b_status"],
+            **draft, "title": row["title"], "pass_b_status": final_pass_b,
         })
         _set_stage(status_path, status, "complete", "知识框架已完成", 1, done=1)
         atomic_json(manifest, {**read_json(manifest), "draft_version": version, "pairing_status": pairing,
-                               "pairing_notes": notes, "status": "draft_ready"})
+                               "pairing_notes": notes, "pass_b_status": final_pass_b, "status": "draft_ready"})
 

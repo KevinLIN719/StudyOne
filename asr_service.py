@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 import wave
+from gpu_lease import GPU, GpuBusy
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_EXTERNAL_ROOT = Path(os.environ.get("STUDYONE_ASR_ROOT") or r"D:\Projects\LecturePipeline")
@@ -207,6 +208,16 @@ class AsrService:
 
         self._dispatcher = threading.Thread(target=self._dispatch_loop, name="studyone-asr-dispatch", daemon=True)
         self._dispatcher.start()
+        GPU.register(self._drain_gpu_worker)
+
+    def _drain_gpu_worker(self):
+        with self._lock:
+            if self._busy:
+                raise AsrBusy("短语音尚未排空")
+            handle = self._worker
+            self._shutdown_worker_locked(graceful=False)
+            if handle is not None and handle.alive():
+                raise AsrBusy("短语音引擎退出失败，不能移交 GPU")
 
     def _python_exe(self) -> Path:
         return self.external_root / ".venv" / "Scripts" / "python.exe"
@@ -426,6 +437,13 @@ class AsrService:
         return handle, True
 
     def _run_job(self, job: _AsrJob) -> dict:
+        try:
+            with GPU.short():
+                return self._run_leased_job(job)
+        except GpuBusy as exc:
+            raise AsrBusy(str(exc)) from exc
+
+    def _run_leased_job(self, job: _AsrJob) -> dict:
         if job.cancelled.is_set() or time.monotonic() >= job.deadline:
             raise AsrError("语音识别排队超时")
 
@@ -527,6 +545,10 @@ class AsrService:
                 self._queue.task_done()
 
     def transcribe(self, payload: dict, *, timeout_s: float | None = None) -> dict:
+        try:
+            GPU.check_short()
+        except GpuBusy as exc:
+            raise AsrBusy(str(exc)) from exc
         raw, duration_s, mode, language, hotwords = decode_wav_payload(payload)
         if not self._mode_available(mode):
             raise AsrUnavailable(f"本地语音模式 {mode} 不可用，请检查 LecturePipeline 模型或切换其他模式")

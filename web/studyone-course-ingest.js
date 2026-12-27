@@ -184,6 +184,77 @@
     let showAuthButton = false;
     let phaseTimers = new Map(); // lec_id -> { key, start }
     let newTrackOpen = false;
+    let viewEpoch = 0;
+    let trackLoadSeq = 0;
+    let submitting = false;
+    let channelInfo = null;
+    let channelError = '';
+
+    const sourceContext = () => ({ trackId, epoch: viewEpoch });
+    const isCurrentSource = source => source.trackId === trackId && source.epoch === viewEpoch;
+
+    function resetReceiptView() {
+      viewEpoch += 1;
+      submitting = false;
+      stopTimers();
+      currentLecId = '';
+      currentStatus = null;
+      trackedStatuses.clear();
+      phaseTimers.clear();
+      setDraftFramework('', null);
+      renderedDraftKey = '';
+      publishedResult = null;
+      pollErrorCount = 0;
+      statusMsg = '';
+      statusCls = 's1-muted';
+      showAuthButton = false;
+    }
+
+    async function refreshChannels() {
+      const source = sourceContext();
+      try {
+        const info = await apiJson('/api/health');
+        if (!isCurrentSource(source)) return;
+        channelInfo = { text: info.text, vision: info.vision };
+        channelError = '';
+      } catch {
+        if (!isCurrentSource(source)) return;
+        channelInfo = null;
+        channelError = '无法读取模型通道状态，请刷新状态或打开模型设置后重试。';
+      }
+      renderChannelDisclosure();
+    }
+
+    function usesLocalVision() {
+      return formDraft.mode !== 'youtube' && formDraft.mode !== 'slides_only'
+        && Boolean(selectedAssets.video) && formDraft.enablePassB;
+    }
+
+    function renderChannelDisclosure() {
+      const slot = modalEl?.querySelector?.('#s1-channel-disclosure');
+      if (!slot) return;
+      const describe = kind => {
+        const ch = channelInfo?.[kind];
+        return ch ? `${ch.provider || ch.channel || '未设置'} · ${ch.model || '未设置模型'}（${ch.ready === true ? '已配置' : '需配置'}）` : '尚未确认';
+      };
+      slot.innerHTML = `
+        <p>文本内容将发送至：${esc(describe('text'))}。</p>
+        <p>视觉通道：${esc(describe('vision'))}。${usesLocalVision()
+          ? '已开启画面核对：本地录像的关键帧会发送至该视觉通道。'
+          : '当前不发送本地录像关键帧。'}</p>
+        <p class="s1-muted">通道状态表示配置就绪，未进行连接测试。${esc(channelError)}</p>
+        ${formDraft.enablePassB ? '<button type="button" class="s1-btn s1-btn-sm" id="s1-disable-pass-b">关闭画面核对</button>' : '<span>画面核对已关闭</span>'}
+        <button type="button" class="s1-btn s1-btn-sm" id="s1-channel-settings">打开模型设置</button>
+        <button type="button" class="s1-btn s1-btn-sm" id="s1-channel-refresh">刷新通道状态</button>`;
+      slot.querySelector?.('#s1-disable-pass-b')?.addEventListener('click', () => {
+        formDraft.enablePassB = false;
+        const check = modalEl.querySelector?.('#s1-enable-pass-b');
+        if (check) check.checked = false;
+        renderChannelDisclosure();
+      });
+      slot.querySelector?.('#s1-channel-settings')?.addEventListener('click', () => global.StudyOneSettings?.open?.({ tab: usesLocalVision() ? 'vision' : 'text' }));
+      slot.querySelector?.('#s1-channel-refresh')?.addEventListener('click', () => void refreshChannels());
+    }
 
     // Independent Box A: Smart quick import list (auto-matched or pairing table, zero folder nav)
     let quickBox = {
@@ -357,6 +428,36 @@
       }
     }
 
+    // Blank import drafts belong to the previous course space. Switching space (or
+    // swapping the lecture video link) must not leak title, page range or captions.
+    function resetFormDraft(options = {}) {
+      formDraft = {
+        title: '',
+        mode: 'transcript_slides',
+        pageStart: '',
+        pageEnd: '',
+        enablePassB: true,
+        moreOpen: false,
+      };
+      if (options.keepMode && options.mode) formDraft.mode = options.mode;
+    }
+
+    // Shared page-range guard: half-filled, non-integer or reversed ranges must be
+    // reported before submit instead of silently dropping page_range.
+    function validatePageRange(rawStart, rawEnd) {
+      const start = String(rawStart ?? '').trim();
+      const end = String(rawEnd ?? '').trim();
+      if (!start && !end) return { ok: true, range: undefined };
+      if (!start || !end) return { ok: false, error: '课件页码范围需同时填写起始页与结束页' };
+      const first = Number(start);
+      const last = Number(end);
+      if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last < 1) {
+        return { ok: false, error: '课件页码需为不小于 1 的整数' };
+      }
+      if (first > last) return { ok: false, error: '起始页不能大于结束页' };
+      return { ok: true, range: [first, last] };
+    }
+
     function ensureModal() {
       if (modalEl) return modalEl;
       if (!doc || typeof doc.createElement !== 'function') return null;
@@ -485,7 +586,15 @@
     }
 
     async function loadTrackData(tid) {
+      if (tid !== trackId) {
+        resetReceiptView();
+        selectedAssets = { pdf: '', transcript: '', video: '' };
+        assets = [];
+        lectures = [];
+      }
       trackId = tid;
+      const source = sourceContext();
+      const seq = ++trackLoadSeq;
       lastSlotDirByKind = loadRememberedDirs(tid);
       if (!trackId || trackId === 'studyone-code') {
         assets = [];
@@ -493,20 +602,29 @@
         return;
       }
       const [aRes, lRes] = await Promise.all([
-        apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/assets`),
-        apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/lectures`),
+        apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(tid)}/assets`),
+        apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(tid)}/lectures`),
       ]);
+      if (!isCurrentSource(source) || seq !== trackLoadSeq) return false;
       assets = Array.isArray(aRes.assets) ? aRes.assets : [];
       lectures = Array.isArray(lRes.lectures) ? lRes.lectures : [];
+      return true;
     }
 
-    async function restoreRelevantLecture() {
-      if (!trackId || !lectures.length) return;
+    async function restoreRelevantLecture(lectureId = '') {
+      if (!trackId) return;
+      const source = sourceContext();
+      const requested = lectureId ? lectures.find(l => l.lec_id === lectureId) : null;
+      if (lectureId && !requested) {
+        setNote('该课程空间中找不到指定讲次，请在已导入讲次中重新选择。', 's1-status-bad');
+        return;
+      }
       const unpublished = lectures.filter(l => !l.published_version);
       const activeAndDraft = unpublished.filter(l =>
         ['running', 'queued', 'cancelling', 'draft_ready'].includes(l.status)
       );
       const toTrack = [...activeAndDraft];
+      if (requested && !toTrack.some(l => l.lec_id === lectureId)) toTrack.push(requested);
       if (!toTrack.length) {
         const fallbackOrder = ['failed', 'interrupted', 'cancelled'];
         for (const st of fallbackOrder) {
@@ -521,6 +639,7 @@
       for (const l of toTrack) {
         if (!trackedStatuses.has(l.lec_id)) trackedStatuses.set(l.lec_id, l);
       }
+      if (requested) currentLecId = requested.lec_id;
       if (!currentLecId || !trackedStatuses.has(currentLecId)) {
         const primary = toTrack.find(l => l.status === 'running')
           || toTrack.find(l => l.status === 'draft_ready')
@@ -529,7 +648,7 @@
       }
       try {
         await pollOnce();
-        if (hasAnyActiveJob()) schedulePoll(1000);
+        if (isCurrentSource(source) && hasAnyActiveJob()) schedulePoll(1000);
       } catch { /* ignore restore failures */ }
     }
 
@@ -753,11 +872,35 @@
       return created;
     }
 
+    async function acceptIngestResult(res, source = sourceContext()) {
+      if (!isCurrentSource(source)) return res;
+      trackedStatuses.set(res.lec_id, res);
+      if (!currentLecId || !['running'].includes(trackedStatuses.get(currentLecId)?.status)) {
+        currentLecId = res.lec_id;
+      }
+      currentStatus = trackedStatuses.get(currentLecId) || res;
+      syncStageTimer(res);
+      setNote('');
+      if (res.status === 'draft_ready') {
+        const fw = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(source.trackId)}/lectures/${encodeURIComponent(res.lec_id)}/framework?draft`);
+        if (!isCurrentSource(source)) return res;
+        setDraftFramework(res.lec_id, fw);
+        await loadTrackData(source.trackId);
+        if (!isCurrentSource(source)) return res;
+        renderProgressOnly();
+        return res;
+      }
+      renderProgressOnly();
+      schedulePoll(1000);
+      return res;
+    }
+
     async function startIngest(payload) {
       if (!trackId || trackId === 'studyone-code') {
         throw new Error('请先新建或选择课程空间');
       }
       captureFormFromDom();
+      const source = sourceContext();
       publishedResult = null;
       pollErrorCount = 0;
       let res;
@@ -768,35 +911,23 @@
           body: JSON.stringify(payload),
         });
       } catch (err) {
+        if (!isCurrentSource(source)) return null;
         if (err.status === 409 && err.code === 'ingest_active') {
-          await loadTrackData(trackId);
+          await loadTrackData(source.trackId);
+          if (!isCurrentSource(source)) return null;
           await restoreRelevantLecture();
+          if (!isCurrentSource(source)) return null;
           setNote('该讲次正在后台运行，已为你恢复实时进度', 's1-muted');
           return currentStatus;
         }
         throw err;
       }
-      trackedStatuses.set(res.lec_id, res);
-      if (!currentLecId || !['running'].includes(trackedStatuses.get(currentLecId)?.status)) {
-        currentLecId = res.lec_id;
-      }
-      currentStatus = trackedStatuses.get(currentLecId) || res;
-      syncStageTimer(res);
-      setNote('');
-      if (res.status === 'draft_ready') {
-        const fw = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/lectures/${encodeURIComponent(res.lec_id)}/framework?draft`);
-        setDraftFramework(res.lec_id, fw);
-        await loadTrackData(trackId);
-        renderProgressOnly();
-        return res;
-      }
-      renderProgressOnly();
-      schedulePoll(1000);
-      return res;
+      return await acceptIngestResult(res, source);
     }
 
     async function pollOnce() {
       if (!trackId) return null;
+      const source = sourceContext();
       const ids = Array.from(trackedStatuses.keys());
       if (currentLecId && !ids.includes(currentLecId)) ids.unshift(currentLecId);
       if (!ids.length) return null;
@@ -809,14 +940,15 @@
         if (prev && ids.length > 1 && ['cancelled', 'failed', 'interrupted'].includes(prev.status) && lid !== currentLecId) {
           continue;
         }
-        const st = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/lectures/${encodeURIComponent(lid)}/status`);
+        const st = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(source.trackId)}/lectures/${encodeURIComponent(lid)}/status`);
+        if (!isCurrentSource(source)) return null;
         trackedStatuses.set(lid, st);
         syncStageTimer(st);
         if (lid === currentLecId) primaryStatus = st;
         if (st.status === 'draft_ready') {
           const sameLoaded = Boolean(draftFramework && draftLecId === lid
             && (!st.draft_version || draftFramework.draft_version === st.draft_version));
-          if (!sameLoaded && (!draftFramework || draftLecId === lid)) {
+          if (!sameLoaded && (!draftFramework || draftLecId === lid) && (!newlyDraftId || lid === currentLecId)) {
             newlyDraftId = lid;
           }
         }
@@ -826,9 +958,11 @@
       currentStatus = primaryStatus;
 
       if (newlyDraftId) {
-        const fw = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/lectures/${encodeURIComponent(newlyDraftId)}/framework?draft`);
+        const fw = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(source.trackId)}/lectures/${encodeURIComponent(newlyDraftId)}/framework?draft`);
+        if (!isCurrentSource(source)) return null;
         setDraftFramework(newlyDraftId, fw);
-        await loadTrackData(trackId);
+        await loadTrackData(source.trackId);
+        if (!isCurrentSource(source)) return null;
       }
       if (hasAnyActiveJob()) {
         ensureTickTimer();
@@ -841,6 +975,7 @@
     }
 
     function schedulePoll(delayMs = 1000) {
+      const source = sourceContext();
       if (pollTimer && typeof global.clearTimeout === 'function') {
         global.clearTimeout(pollTimer);
       }
@@ -852,10 +987,12 @@
       ensureTickTimer();
       if (typeof global.setTimeout === 'function') {
         pollTimer = global.setTimeout(async () => {
+          if (!isCurrentSource(source)) return;
           try {
             await pollOnce();
-            if (hasAnyActiveJob()) schedulePoll(1000);
+            if (isCurrentSource(source) && hasAnyActiveJob()) schedulePoll(1000);
           } catch (err) {
+            if (!isCurrentSource(source)) return;
             pollErrorCount += 1;
             if (pollErrorCount <= 5) {
               schedulePoll(Math.min(5000, 1200 * pollErrorCount));
@@ -871,11 +1008,14 @@
 
     async function cancelIngest(lecId = currentLecId) {
       if (!trackId || !lecId) return null;
-      const res = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/lectures/${encodeURIComponent(lecId)}/cancel`, {
+      const source = sourceContext();
+      if (!trackedStatuses.has(lecId) && !lectures.some(l => l.lec_id === lecId)) return null;
+      const res = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(source.trackId)}/lectures/${encodeURIComponent(lecId)}/cancel`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{}',
       });
+      if (!isCurrentSource(source)) return res;
       trackedStatuses.set(lecId, res);
       if (lecId === currentLecId) currentStatus = res;
       syncStageTimer(res);
@@ -886,6 +1026,7 @@
 
     async function retryIngest(lecId = currentLecId, opts = {}) {
       if (!trackId || !lecId) return null;
+      const source = sourceContext();
       const retryToken = `retry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const body = { retry_token: retryToken };
       if (opts.scope) body.scope = opts.scope;
@@ -894,6 +1035,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
+      if (!isCurrentSource(source)) return res;
       currentLecId = lecId;
       trackedStatuses.set(lecId, res);
       currentStatus = res;
@@ -1324,21 +1466,34 @@
 
     function bindProgressAndDraftEvents(container) {
       if (!container) return;
+      const source = sourceContext();
       container.querySelectorAll?.('[data-prog-cancel]').forEach(btn => {
-        btn.addEventListener('click', () => void cancelIngest(btn.dataset.progCancel));
+        btn.addEventListener('click', async () => {
+          if (!isCurrentSource(source)) return;
+          try { await cancelIngest(btn.dataset.progCancel); } catch (err) {
+            if (isCurrentSource(source)) setNote('取消失败：' + (err.message || err), 's1-status-bad');
+          }
+        });
       });
       container.querySelectorAll?.('[data-prog-retry]').forEach(btn => {
-        btn.addEventListener('click', () => void retryIngest(btn.dataset.progRetry));
+        btn.addEventListener('click', async () => {
+          if (!isCurrentSource(source)) return;
+          try { await retryIngest(btn.dataset.progRetry); } catch (err) {
+            if (isCurrentSource(source)) setNote('重试失败：' + (err.message || err), 's1-status-bad');
+          }
+        });
       });
       container.querySelectorAll?.('[data-prog-preview]').forEach(btn => {
         btn.addEventListener('click', async () => {
+          if (!isCurrentSource(source)) return;
           const lid = btn.dataset.progPreview;
           try {
-            const fw = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/lectures/${encodeURIComponent(lid)}/framework?draft`);
+            const fw = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(source.trackId)}/lectures/${encodeURIComponent(lid)}/framework?draft`);
+            if (!isCurrentSource(source)) return;
             setDraftFramework(lid, fw);
             renderProgressOnly(true);
           } catch (err) {
-            setNote('加载草稿失败：' + (err.message || err), 's1-status-bad');
+            if (isCurrentSource(source)) setNote('加载草稿失败：' + (err.message || err), 's1-status-bad');
           }
         });
       });
@@ -1469,7 +1624,7 @@
           <p class="${esc(statusCls)}" id="s1-ingest-note" role="status" aria-live="polite">${esc(statusMsg)}</p>
         `;
         body.querySelector?.('#s1-manage-track')?.addEventListener('change', async e => {
-          await loadTrackData(e.target.value);
+          if (await loadTrackData(e.target.value) === false) return;
           render();
         });
         body.querySelectorAll?.('[data-m-learn]').forEach(btn => {
@@ -1545,7 +1700,9 @@
               <span>导入模式</span>
               <select id="s1-ingest-mode">
                 <option value="transcript_slides"${formDraft.mode === 'transcript_slides' ? ' selected' : ''}>逐字稿 + 课件 + 录像</option>
+                <option value="video_slides"${formDraft.mode === 'video_slides' ? ' selected' : ''}>仅本地录像 + 课件（GPU 自动转录）</option>
                 <option value="slides_only"${formDraft.mode === 'slides_only' ? ' selected' : ''}>纯课件 PDF</option>
+                <option value="youtube"${formDraft.mode === 'youtube' ? ' selected' : ''}>YouTube 课程视频</option>
               </select>
             </label>
             <label class="s1-field-col" style="grid-column: 1 / -1">
@@ -1573,13 +1730,31 @@
           </div>
         </div>
 
+        ${formDraft.mode === 'youtube' ? `
+        <div class="s1-ingest-assets s1-yt-import-panel">
+          <div class="s1-asset-slot">
+            <label class="s1-field-col">
+              <span>YouTube 视频链接 *</span>
+              <input type="url" id="s1-yt-url" placeholder="https://www.youtube.com/watch?v=..." value="${esc(formDraft.youtubeUrl || '')}">
+            </label>
+            <label class="s1-field-col" style="margin-top:8px">
+              <span>备用字幕文本（可选，无公开字幕时粘贴）</span>
+              <textarea id="s1-yt-transcript" rows="3" placeholder="留空则自动抓取 YouTube 公开字幕…">${esc(formDraft.youtubeTranscript || '')}</textarea>
+            </label>
+          </div>
+          ${renderAssetSlot('pdf', '配套课件 PDF（可选）', false)}
+        </div>
+        ` : `
         <div id="s1-quick-import-slot">${renderQuickImportMarkup()}</div>
 
         <div class="s1-ingest-assets">
-          ${renderAssetSlot('pdf', '课件 PDF', true)}
-          ${renderAssetSlot('transcript', '逐字稿', true)}
-          ${renderAssetSlot('video', '录像', false)}
+          ${renderAssetSlot('pdf', formDraft.mode === 'video_slides' ? '配套课件 PDF（可选）' : '课件 PDF', formDraft.mode !== 'video_slides')}
+          ${formDraft.mode === 'video_slides' ? '' : renderAssetSlot('transcript', '逐字稿', true)}
+          ${renderAssetSlot('video', '录像', formDraft.mode === 'video_slides')}
         </div>
+        `}
+
+        <div class="s1-ingest-section" id="s1-channel-disclosure" role="status" aria-live="polite"></div>
 
         <div class="s1-ingest-actions">
           <button type="button" class="s1-btn ${inStep4 ? 's1-btn-outline' : 's1-btn-primary'}" id="s1-ingest-start-btn">开始构建</button>
@@ -1595,6 +1770,7 @@
         body.querySelector?.('[data-slot="transcript"]')?.setAttribute('style', 'display:none');
         body.querySelector?.('[data-slot="video"]')?.setAttribute('style', 'display:none');
       }
+      renderChannelDisclosure();
 
       bindQuickImportEvents(body.querySelector?.('#s1-quick-import-slot'));
       for (const k of ['pdf', 'transcript', 'video']) {
@@ -1613,6 +1789,7 @@
         }
         captureFormFromDom();
         selectedAssets = { pdf: '', transcript: '', video: '' };
+        resetFormDraft();
         clearAllSlotErrors();
         publishedResult = null;
         currentLecId = '';
@@ -1622,8 +1799,9 @@
         setDraftFramework('', null);
         renderedDraftKey = '';
         stopTimers();
-        await loadTrackData(e.target.value);
+        if (await loadTrackData(e.target.value) === false) return;
         render();
+        void refreshChannels();
         await restoreRelevantLecture();
       });
       body.querySelector?.('#s1-ingest-title')?.addEventListener('input', e => {
@@ -1637,13 +1815,26 @@
       });
       body.querySelector?.('#s1-enable-pass-b')?.addEventListener('change', e => {
         formDraft.enablePassB = Boolean(e.target.checked);
+        renderChannelDisclosure();
       });
       body.querySelector?.('#s1-ingest-mode')?.addEventListener('change', e => {
+        const prevMode = formDraft.mode;
         formDraft.mode = e.target.value;
+        if (prevMode === 'youtube' || formDraft.mode === 'youtube' || prevMode === 'video_slides' || formDraft.mode === 'video_slides') {
+          render();
+          return;
+        }
         const slidesOnly = e.target.value === 'slides_only';
         body.querySelector?.('[data-slot="transcript"]')?.setAttribute('style', slidesOnly ? 'display:none' : '');
         body.querySelector?.('[data-slot="video"]')?.setAttribute('style', slidesOnly ? 'display:none' : '');
         renderStepsHeader();
+        renderChannelDisclosure();
+      });
+      body.querySelector?.('#s1-yt-url')?.addEventListener('input', e => {
+        formDraft.youtubeUrl = e.target.value;
+      });
+      body.querySelector?.('#s1-yt-transcript')?.addEventListener('input', e => {
+        formDraft.youtubeTranscript = e.target.value;
       });
       body.querySelectorAll?.('[data-toggle-path]').forEach(btn => {
         btn.addEventListener('click', () => {
@@ -1674,6 +1865,7 @@
           selectedAssets[kind] = sel.value;
           if (sel.value) setSlotError(kind, '');
           renderStepsHeader();
+          renderChannelDisclosure();
         });
       });
       body.querySelectorAll?.('[data-asset-link]').forEach(btn => {
@@ -1693,13 +1885,97 @@
         global.StudyOneSettings?.open?.({ tab: 'extras', focusCourseRoots: true });
       });
       body.querySelector?.('#s1-ingest-start-btn')?.addEventListener('click', async () => {
+        if (submitting) return;
         captureFormFromDom();
+        if (channelInfo?.text?.ready !== true) {
+          setNote('文本通道尚未就绪，请打开模型设置并刷新通道状态后重试。', 's1-status-bad');
+          return;
+        }
+        if (usesLocalVision() && channelInfo?.vision?.ready !== true) {
+          setNote('视觉通道尚未就绪，请关闭画面核对，或配置视觉通道并刷新状态后重试。', 's1-status-bad');
+          return;
+        }
         const mode = formDraft.mode || 'transcript_slides';
         const title = String(formDraft.title || '').trim();
-        const pStart = Number(formDraft.pageStart || 0);
-        const pEnd = Number(formDraft.pageEnd || 0);
+        if (mode === 'youtube') {
+          const ytUrl = String(body.querySelector?.('#s1-yt-url')?.value ?? formDraft.youtubeUrl ?? '').trim();
+          const ytTranscript = String(body.querySelector?.('#s1-yt-transcript')?.value ?? formDraft.youtubeTranscript ?? '').trim();
+          if (!trackId) {
+            setNote('请先选择或新建课程空间', 's1-status-bad');
+            return;
+          }
+          if (!ytUrl) {
+            setNote('请先输入 YouTube 视频链接', 's1-status-bad');
+            return;
+          }
+          const ytPageRange = validatePageRange(formDraft.pageStart, formDraft.pageEnd);
+          if (!ytPageRange.ok) {
+            setNote(ytPageRange.error, 's1-status-bad');
+            return;
+          }
+          setNote('正在抓取 YouTube 公开字幕并提交构建…', 's1-muted');
+          const source = sourceContext();
+          submitting = true;
+          const startButton = body.querySelector?.('#s1-ingest-start-btn');
+          if (startButton) startButton.disabled = true;
+          try {
+            let res;
+            try {
+              res = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/youtube/import`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  url: ytUrl,
+                  title,
+                  transcript_text: ytTranscript,
+                  pdf_asset_id: selectedAssets.pdf || undefined,
+                  page_range: ytPageRange.range,
+                  auto_ingest: true,
+                  enable_pass_b: false,
+                }),
+              });
+            } catch (err) {
+              if (!isCurrentSource(source)) return;
+              if (err.status === 409 && err.code === 'ingest_active') {
+                await loadTrackData(source.trackId);
+                if (!isCurrentSource(source)) return;
+                await restoreRelevantLecture(err.data?.lec_id || err.data?.lecture?.lec_id || '');
+                if (!isCurrentSource(source)) return;
+                setNote('该 YouTube 讲次正在后台运行，已为你恢复实时进度', 's1-muted');
+                return;
+              }
+              setNote('YouTube 导入受理失败：' + (err.message || err), 's1-status-bad');
+              return;
+            }
+            if (!isCurrentSource(source)) return;
+            publishedResult = null;
+            pollErrorCount = 0;
+            // Register the accepted receipt before optional list refreshes can fail.
+            try {
+              await acceptIngestResult(res, source);
+            } catch {
+              if (!isCurrentSource(source)) return;
+              schedulePoll(1000);
+              setNote('YouTube 导入已受理，暂时无法读取进度，请稍后重开窗口查看。', 's1-muted');
+              return;
+            }
+            if (isCurrentSource(source) && ['queued', 'running'].includes(res.status)) {
+              setNote('YouTube 导入已受理，正在构建知识框架…', 's1-status-ok');
+            }
+            return;
+          } finally {
+            if (isCurrentSource(source)) {
+              submitting = false;
+              if (startButton) startButton.disabled = false;
+            }
+          }
+        }
+        const rawStart = String(formDraft.pageStart ?? '').trim();
+        const rawEnd = String(formDraft.pageEnd ?? '').trim();
         const enablePassB = Boolean(formDraft.enablePassB);
         if (!title) return setNote('请填写讲次标题', 's1-status-bad');
+        const pageRange = validatePageRange(rawStart, rawEnd);
+        if (!pageRange.ok) return setNote(pageRange.error, 's1-status-bad');
         const noAssetsPicked = !selectedAssets.pdf && !selectedAssets.transcript && !selectedAssets.video;
         if (noAssetsPicked) {
           const lookup = findUniqueResumableByTitle(title);
@@ -1722,7 +1998,13 @@
             }
           }
         }
-        if (!selectedAssets.pdf) {
+        if (mode === 'video_slides') {
+          if (!selectedAssets.video) {
+            const msg = '本地录像自动转录模式必须先选择本地录像文件';
+            setSlotError('video', msg);
+            return setNote(msg, 's1-status-bad');
+          }
+        } else if (!selectedAssets.pdf) {
           const msg = '尚未选择课件 PDF。请点击「选择文件」或「从电脑上传」后再构建';
           setSlotError('pdf', msg);
           return setNote(msg, 's1-status-bad');
@@ -1735,14 +2017,15 @@
         const payload = {
           mode,
           title,
-          pdf_asset_id: selectedAssets.pdf,
+          ...(selectedAssets.pdf ? { pdf_asset_id: selectedAssets.pdf } : {}),
+          ...(mode === 'video_slides' ? { video_asset_id: selectedAssets.video } : {}),
           enable_pass_b: enablePassB,
         };
         if (mode === 'transcript_slides') {
           payload.transcript_asset_id = selectedAssets.transcript;
           if (selectedAssets.video) payload.video_asset_id = selectedAssets.video;
         }
-        if (pStart >= 1 && pEnd >= pStart) payload.page_range = [pStart, pEnd];
+        if (pageRange.range) payload.page_range = pageRange.range;
         try {
           await startIngest(payload);
         } catch (err) {
@@ -1754,6 +2037,9 @@
     async function open(options = {}) {
       const root = ensureModal();
       if (!root) return;
+      resetReceiptView();
+      channelInfo = null;
+      channelError = '';
       activeTab = options.tab || 'ingest';
       statusMsg = '';
       showAuthButton = false;
@@ -1767,32 +2053,45 @@
       slotPicker.kind = null;
       slotPicker.data = null;
       slotPicker.error = '';
-      const list = Array.isArray(options.tracks) ? options.tracks : [];
+      const list = Array.isArray(options.tracks) ? [...options.tracks] : [...tracks];
+      if (options.trackId && options.trackId !== 'studyone-code' && !list.some(t => t.track_id === options.trackId)) {
+        list.push({ track_id: options.trackId, title: options.trackId });
+      }
       tracks = list;
       const courseTracks = list.filter(t => !t.builtin && t.track_id !== 'studyone-code');
       const initial = (options.trackId && options.trackId !== 'studyone-code')
         ? options.trackId
         : (courseTracks[0]?.track_id || '');
+      let source;
       if (initial) {
-        try { await loadTrackData(initial); } catch { /* ignore */ }
+        const loading = loadTrackData(initial);
+        source = sourceContext();
+        try { await loading; } catch { /* ignore */ }
       } else {
         trackId = '';
         assets = [];
         lectures = [];
+        source = sourceContext();
       }
+      if (!isCurrentSource(source)) return;
       root.hidden = false;
       render();
+      void refreshChannels();
       if (trackId && options.autoLoadQuick !== false) {
         void browseQuickImport(null);
       }
       if (lectures.length) {
-        await restoreRelevantLecture();
+        await restoreRelevantLecture(options.lectureId || '');
+      } else if (options.lectureId && isCurrentSource(source)) {
+        setNote('该课程空间中找不到指定讲次，请在已导入讲次中重新选择。', 's1-status-bad');
       } else if (hasAnyActiveJob()) {
         schedulePoll(500);
       }
     }
 
     function close() {
+      viewEpoch += 1;
+      submitting = false;
       stopTimers();
       closeNewTrackModal();
       if (modalEl) modalEl.hidden = true;
@@ -1816,6 +2115,8 @@
       cancelIngest,
       retryIngest,
       publishFramework,
+      validatePageRange,
+      resetFormDraft,
       getState: () => ({ trackId, currentLecId, currentStatus, trackedCount: trackedStatuses.size, draftFramework, quickBox, slotPicker, selectedAssets, formDraft, newTrackOpen }),
     };
   }

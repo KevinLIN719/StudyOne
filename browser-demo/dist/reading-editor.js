@@ -121,9 +121,15 @@ function renderNoteMarkup(root,value) {
   if (math) root.append('$$\n'+math.join('\n'));
   renderInlineMath(root);
 }
+function notifyEntriesChanged() {
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('s1:entries-changed'));
+  }
+}
 function refreshEntries() {
   if (state.sel>=0 && $('#parapane').classList.contains('on')) select(state.sel,true);
   syncReadingOverview();
+  notifyEntriesChanged();
 }
 async function saveReadingEntry(input) {
   const path=state.path,token=state.annoToken;
@@ -133,6 +139,7 @@ async function saveReadingEntry(input) {
   if (!ok || !currentSession(path,token)) return null;
   state.entries=[item,...(state.entries || []).filter(e=>e.id!==item.id)];
   syncReadingOverview();
+  notifyEntriesChanged();
   return item;
 }
 function notebookScope(){
@@ -185,17 +192,47 @@ async function undoDeletion(last,button){
     if(undoStack.at(-1)===last) refreshEntries();
   }
 }
+function isClipSaved(title, detail, source) {
+  const entries = state.entries || [];
+  const normTitle = String(title || '').slice(0, 500);
+  const srcIdx = source?.idx ?? source?.i;
+  const srcPage = source?.page;
+  return entries.some(e => {
+    if (e.kind !== 'clip' || e.title !== normTitle) return false;
+    if (srcIdx != null) return (e.source?.idx ?? e.source?.i) === srcIdx && (srcPage == null || e.source?.page === srcPage);
+    if (srcPage != null && source?.text) return e.source?.page === srcPage && e.source?.text === source.text;
+    return String(e.detail || '') === String(detail || '');
+  });
+}
 function addClipButton(root,title,detail,source) {
   renderInlineMath(root);
   const button=document.createElement('button');
-  button.textContent='收藏到笔记';root.append(button);
+  root.append(button);
   const path=state.path,token=state.annoToken;
+  const syncState = () => {
+    const saved = isClipSaved(title, detail, source);
+    button.textContent = saved ? '已收藏到笔记' : '收藏到笔记';
+    button.disabled = saved;
+    button.dataset.clipSaved = saved ? '1' : '0';
+  };
+  syncState();
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const onChanged = () => {
+      if (!button.isConnected || !currentSession(path, token)) {
+        window.removeEventListener('s1:entries-changed', onChanged);
+        return;
+      }
+      syncState();
+    };
+    window.addEventListener('s1:entries-changed', onChanged);
+  }
   button.onclick=async()=>{
-    if(!currentSession(path,token))return;
+    if(!currentSession(path,token) || button.disabled)return;
     button.disabled=true;
     const snapshot=source?.text ? {page:source.page,idx:source.idx??source.i,text:source.text} : null;
     const saved=await saveReadingEntry({kind:'clip',title:String(title).slice(0,500),detail:String(detail||''),text:'',page:snapshot?.page,source:snapshot});
-    button.textContent=saved?'已收藏':'保存失败，重试';button.disabled=!!saved;
+    if (saved) syncState();
+    else { button.textContent='保存失败，重试'; button.disabled=false; }
   };
 }
 function reviewTemplate(){
@@ -220,8 +257,10 @@ function reviewTemplate(){
     return (page?pageLabel(page):'待定位 · ')+note.text;
   }));
   const highlights=state.entries.filter(e=>e.kind==='formula'||e.kind==='clip');
-  if(highlights.length) section('公式与收藏',highlights.map(e=>pageLabel(e.page)+
-    [e.title,e.latex?'$'+e.latex+'$':'',e.text].filter(Boolean).join(' · ')));
+  if(highlights.length) section('公式与收藏',highlights.map(e=>{
+    const snippet = e.text || (e.detail ? e.detail.replace(/\s+/g,' ').trim().slice(0,220) : '');
+    return pageLabel(e.page)+[e.title,e.latex?'$'+e.latex+'$':'',snippet].filter(Boolean).join(' · ');
+  }));
   section('局限与未解决问题',[
     ...readingBookmark.bookmarks.filter(b=>b.question).map(b=>pageLabel(b.page)+b.question),
     ...state.entries.filter(e=>e.kind==='question'&&!e.resolved).map(e=>pageLabel(e.page)+[e.title,e.text].filter(Boolean).join(' · '))
@@ -291,6 +330,30 @@ function openReadingEditor(record={},annotation=false) {
     writeDraft(key,null);entryDialog.close();refreshEntries();
   };
   const eventHandler=form.onsubmit;
+  const syncBtn = $('#entry-review-sync') || (() => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.id = 'entry-review-sync';
+    b.textContent = '同步最新笔记';
+    $('#entry-discard').before(b);
+    return b;
+  })();
+  syncBtn.hidden = !(record.id && kind.value === 'review');
+  syncBtn.onclick = () => {
+    const fresh = reviewTemplate();
+    const existingLines = new Set(body.value.split('\n').map(l => l.trim()).filter(l => l.startsWith('- ')));
+    const added = fresh.split('\n').filter(l => {
+      const t = l.trim();
+      return t.startsWith('- ') && t !== '-' && !existingLines.has(t);
+    });
+    if (!added.length) {
+      status.textContent = '当前回顾已包含全部最新笔记。';
+      return;
+    }
+    body.value = (body.value.trimEnd() + '\n\n## 新增记录同步\n' + added.join('\n')).trim();
+    form.oninput();
+    status.textContent = `已同步 ${added.length} 条新增记录（记得点击保存）`;
+  };
   $('#entry-discard').onclick=()=>{if(confirm('放弃这份未保存的草稿？')){writeDraft(key,null);entryDialog.close();}};
   save.disabled=false;preview();entryDialog.showModal();body.focus();
 }

@@ -112,7 +112,7 @@ function makeFakeDom() {
     CustomEvent: function CustomEvent(type, init) { this.type = type; this.detail = init?.detail; },
     async fetch(url, opts) {
       calls.push({ url, opts });
-      if (url === '/api/tasks') {
+      if (url.startsWith('/api/tasks?scope=all&')) {
         return { ok: true, status: 200, json: async () => ({ tasks: [{ task_id: 't1', workspace: 'books', status: 'running', kind: 'parse' }] }) };
       }
       if (url === '/api/tasks/t1/cancel?workspace=books') {
@@ -244,6 +244,12 @@ function makeFakeDom() {
   assert.equal(ctx.StudyOneSettings.effectiveVisionKind('app', 'inherit'), 'app');
   assert.equal(ctx.StudyOneSettings.effectiveVisionKind('api', 'inherit'), 'api');
   assert.equal(ctx.StudyOneSettings.effectiveVisionKind('api', 'cli'), 'cli');
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.StudyOneSettings.buildPatch(
+    { discussion_retitle: true }, { discussion_retitle: false }
+  ))), { discussion_retitle: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.StudyOneSettings.buildPatch(
+    { discussion_retitle: false }, { discussion_retitle: true }
+  ))), { discussion_retitle: false });
 
   // Settings Center full modal flow (open -> edit -> save -> test text & vision -> diagnostics)
   const setIds = [
@@ -253,6 +259,7 @@ function makeFakeDom() {
     's1-vision-codex-group', 's1-vision-api-group', 's1-vision-codex-model', 's1-vision-effort',
     's1-vision-base', 's1-vision-model', 's1-vision-key', 's1-clear-vkey-row', 's1-clear-vkey',
     's1-zhihu-source', 's1-zhihu-secret', 's1-zhihu-remove-row', 's1-zhihu-remove',
+    's1-discussion-retitle',
     's1-pref-theme', 's1-pref-mascot', 's1-open-legacy', 's1-set-save', 's1-set-stat',
     's1-test-text', 's1-test-text-stat', 's1-test-vision', 's1-test-vision-stat',
     's1-diag-check', 's1-diag-models', 's1-diag-stat', 's1-diag-cli', 's1-diag-login',

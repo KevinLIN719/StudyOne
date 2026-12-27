@@ -9,7 +9,9 @@ import io
 import copy
 import time
 import socket
-from urllib.parse import parse_qs, unquote, urlsplit
+import math
+import logging
+from urllib.parse import parse_qs, unquote, urlsplit, urlencode
 
 import workspace_store as workspaces
 import workspace_tasks
@@ -26,6 +28,7 @@ import summary_pipeline  # noqa: E402
 import claim_check  # noqa: E402
 import figure  # noqa: E402
 import paragraph_explain  # noqa: E402
+import discussion  # noqa: E402
 import repro  # noqa: E402
 import paper_compare
 import figure_catalogue
@@ -51,6 +54,7 @@ _LEGACY_TUTOR_LIMIT = threading.BoundedSemaphore(2)
 _COURSE_INGEST = {}
 _COURSE_UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 _COURSE_STREAM_SLOTS = threading.BoundedSemaphore(6)
+_MEDIA_PROBE_SLOTS = threading.BoundedSemaphore(1)
 
 
 def task_pool():
@@ -67,6 +71,89 @@ def course_ingest_manager(context):
         if context.state not in _COURSE_INGEST:
             _COURSE_INGEST[context.state] = CourseIngestManager(context)
         return _COURSE_INGEST[context.state]
+
+
+def _summary_json(path):
+    try:
+        value = json.loads(workspaces.WorkspaceContext.isolated(path).read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def recent_course_sessions(context):
+    """Local metadata only; never serialize messages, drafts or model configs."""
+    scopes = [(course_tracks.BUILTIN, context.state)]
+    for path in (context.state / "tracks").glob("*/track.json"):
+        try:
+            course_tracks.identifier(path.parent.name)
+            if _summary_json(path):
+                scopes.append((path.parent.name, path.parent))
+        except ValueError:
+            continue
+    result = []
+    for tid, state in scopes:
+        access = _summary_json(state / "session_access.json")
+        for path in (state / "sessions").glob("*.json"):
+            row = _summary_json(path)
+            sid, course = row.get("session_id"), row.get("course_id")
+            if (not isinstance(sid, str) or not re.fullmatch(r"[0-9a-f]{32}", sid)
+                    or sid != path.stem or not isinstance(course, str) or len(course) > 200):
+                continue
+            updated = row.get("updated_at", 0)
+            updated = updated if type(updated) in (int, float) and math.isfinite(updated) else 0
+            visited = access.get(sid, updated)
+            visited = visited if type(visited) in (int, float) and math.isfinite(visited) else updated
+            result.append({"track_id": tid, "course_id": course, "session_id": sid,
+                           "updated_at": updated, "last_accessed": visited,
+                           "href": "/learn?" + urlencode({"track": tid, "course": course, "session": sid})})
+    return sorted(result, key=lambda row: row["last_accessed"], reverse=True)
+
+
+def touch_session_access(context, session_id):
+    try:
+        with _STORE_LOCK:
+            path = context.isolated(context.state / "session_access.json")
+            access = _summary_json(path)
+            access[session_id] = time.time()
+            workspaces.atomic_json(path, access)
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Session access tracking failed code=%s", type(exc).__name__)
+
+
+def task_links(row):
+    tid = (row.get("doc_id") or course_tracks.BUILTIN) if row["workspace"] == "code" else None
+    claims = {"workspace": row["workspace"]}
+    if tid:
+        claims["track"] = tid
+    return {**row, "source": "task", "track_id": tid,
+            "href": "/learn?" + urlencode({"track": tid}) if tid else "/" + row["workspace"],
+            "cancel_url": "/api/tasks/" + row["task_id"] + "/cancel?" + urlencode(claims)}
+
+
+def ingest_task_summaries(context):
+    rows = []
+    for path in (context.state / "tracks").glob("*/lectures/*/manifest.json"):
+        row = _summary_json(path)
+        tid, lid = path.parents[2].name, path.parent.name
+        try:
+            course_tracks.identifier(tid)
+            course_tracks.identifier(lid)
+        except ValueError:
+            continue
+        if row.get("status") not in {"queued", "running", "cancelling", "cancelled", "failed",
+                                     "interrupted", "draft_ready", "published", "complete"}:
+            continue
+        try:
+            updated = path.stat().st_mtime
+        except OSError:
+            continue
+        rows.append({"task_id": "ingest:" + tid + ":" + lid, "source": "ingest", "workspace": "code",
+                     "kind": "course_ingest", "track_id": tid, "lec_id": lid,
+                     "status": row["status"], "updated_at": updated,
+                     "href": "/learn?" + urlencode({"track": tid, "lecture": lid}),
+                     "cancel_url": f"/api/workspaces/code/tracks/{tid}/lectures/{lid}/cancel"})
+    return rows
 
 
 def document(payload):
@@ -280,9 +367,7 @@ def delete_paper(payload):
         raise ValueError('只能删除论文列表中的PDF文件')
     with _STORE_LOCK:
         sha = store.sha_of(full)
-        os.remove(full)
-        if not keep:
-            store.delete(sha,block_updates=True)
+        workspaces.legacy_delete(Path(ROOT).resolve(), Path(full), sha, keep)
         _PARSE_CACHE.clear()
     return {'ok':True,'keep_records':keep}
 
@@ -291,7 +376,14 @@ def open_paper(payload):
     """Open a paper and replay cached store data without calling an LLM."""
     sha, full, rel = paper_sha(payload)
     with _STORE_LOCK:
-        return _open_locked(sha, full, rel)
+        result = _open_locked(sha, full, rel)
+        context = workspaces.ACTIVE.get()
+        if context:
+            try:
+                context.touch_access(sha)
+            except (OSError, ValueError) as exc:
+                logging.getLogger(__name__).warning("Document access tracking failed code=%s", type(exc).__name__)
+        return result
 
 
 def _open_locked(sha, full, rel):
@@ -335,7 +427,7 @@ def _open_locked(sha, full, rel):
     if data.get("figures"):
         data["figures"] = figure.refresh_partial_labels(full, data["parse"], data["figures"])
         data = store.save(sha, data)
-    return {"cached": True, "sha": sha, "path": rel, "file": data.get("file"), "bundle": data,
+    return {"cached": True, "sha": sha, "path": rel, "file": data.get("file"), "bundle": discussion.public_book(data),
             "book_progress": data.get("book_progress")}
 
 
@@ -358,6 +450,7 @@ def save_paper(payload):
             ann, _n = llm.dedupe_selfmade_annots(data.get("annots") or {})
             if _n:
                 data = store.merge(sha, {"annots": ann}, path=rel)
+    data = discussion.public_book(data)
     result = {"ok": True, "sha": sha, "counts": {
         "notes": len(data.get("notes") or []),
         "entries": len(data.get("entries") or []),
@@ -403,14 +496,14 @@ def list_papers():
                                 "summary": bool(d.get("summary")),
                                 "annots": len(d.get("annots") or {}),
                                 "notes": len(d.get("notes") or []),
-                                "asks": len(d.get("asks") or [])}
+                                "asks": len(discussion.visible_asks(d))}
         except Exception:
             pass
     return items
 
 
 def document_row(item):
-    data = store.load(item["sha"]) or {}
+    data = discussion.public_book(store.load(item["sha"]) or {})
     cached = None
     if data.get("parse"):
         cached = {"sha": item["sha"], "summary": bool(data.get("summary")),
@@ -439,6 +532,47 @@ class Handler(SimpleHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # Ignore client disconnects (e.g. aborted requests on page turn) during response write.
             self.close_connection = True
+
+    def stream_explanation(self, sources, cfg, sha, rel, cached=None):
+        """Send provisional generation separately from the verified saved result."""
+        cancelled = threading.Event()
+        events = None
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        def send(event, data):
+            body = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        try:
+            if cached is not None:
+                send("result", {"explanation": cached, "cached": True})
+                return
+            events = paragraph_explain.stream(sources, cfg, cancel=cancelled)
+            for item in events:
+                event, data = item["event"], item["data"]
+                if event == "result":
+                    with _STORE_LOCK:
+                        store.merge(sha, {"paragraph_explanation": data["explanation"]}, path=rel)
+                send(event, data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            cancelled.set()
+        except Exception:
+            # A store failure after verification is not a successfully saved explanation.
+            try:
+                send("error", {"code": "explain_unavailable", "message": "讲解未保存，请重试"})
+            except (OSError, ValueError):
+                cancelled.set()
+        finally:
+            cancelled.set()
+            if events is not None:
+                events.close()
 
     def send_file(self, path):
         if not os.path.isfile(path):
@@ -480,8 +614,10 @@ class Handler(SimpleHTTPRequestHandler):
         from course_ingest import confirm_framework, framework
         if not self.local_study():
             return self.send_json({"error": "仅限本机同源访问"}, 403)
-        if self.command == "HEAD" and not (len(parts) >= 4 and parts[1] == "assets"
-                                           and parts[3] in ("stream", "page")):
+        if self.command == "HEAD" and not (
+            (len(parts) >= 4 and parts[1] == "assets" and parts[3] in ("stream", "page"))
+            or (len(parts) == 5 and parts[1] == "lectures" and parts[3] == "frames")
+        ):
             return self.send_json({"error": "unknown api"}, 404)
         if not parts:
             if method == "GET":
@@ -524,6 +660,35 @@ class Handler(SimpleHTTPRequestHandler):
         if tail == ["lectures", "ingest"] and method == "POST":
             row = course_ingest_manager(context).submit(track, payload, llm.snapshot())
             return self.send_json(row, 202)
+        if tail == ["youtube", "import"] and method == "POST":
+            import youtube_ingest
+            body = payload if isinstance(payload, dict) else {}
+            reg = youtube_ingest.register_youtube_assets(
+                track,
+                body.get("url") or "",
+                title=body.get("title") or "",
+                transcript_text=body.get("transcript_text") or "",
+            )
+            if body.get("auto_ingest"):
+                ingest_payload = {
+                    "mode": "transcript_slides",
+                    "title": reg["title"],
+                    "transcript_asset_id": reg["transcript_asset_id"],
+                    "video_asset_id": reg["video_asset_id"],
+                    **({"pdf_asset_id": body["pdf_asset_id"]} if body.get("pdf_asset_id") else {}),
+                    **({"page_range": body["page_range"]} if body.get("page_range") else {}),
+                }
+                row = course_ingest_manager(context).submit(track, ingest_payload, llm.snapshot())
+                return self.send_json({**row, "youtube": reg}, 202)
+            return self.send_json({"ok": True, "youtube": reg})
+        if len(tail) == 4 and tail[0] == "lectures" and tail[2] == "frames" and method == "GET":
+            lec_id, fname = tail[1], tail[3]
+            if not re.fullmatch(r"frame_(?:[0-9a-f]{12}_)?[0-9]{2}\.png", fname):
+                return self.send_json({"error": "关键帧文件名无效"}, 400)
+            frame_path = track.context.isolated(track.lecture(lec_id) / "frames" / fname)
+            if not frame_path.is_file():
+                return self.send_json({"error": "关键帧不存在"}, 404)
+            return self.course_bytes(frame_path.read_bytes(), "image/png")
         if len(tail) == 3 and tail[0] == "lectures":
             lec_id, action = tail[1:]
             if action == "framework" and method == "GET":
@@ -580,6 +745,10 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             self.connection.settimeout(20)
             with track.resolve_track_asset(asset_id, "video") as (row, file):
+                if row.get("source_type") == "youtube" or file is None:
+                    raise course_tracks.CourseError(
+                        "YouTube 远程视频不通过本地流接口播放，请使用嵌入播放器", 400, "remote_video_asset"
+                    )
                 total = row["size_bytes"]
                 code, start, end = course_tracks.byte_range(self.headers.get("Range"), total)
                 mime = {".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
@@ -647,13 +816,17 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/health":
                 settings = llm.snapshot()
                 vision = llm.channel_info(settings["vision"])
+                text = llm.channel_info(settings["text"])
                 return self.send_json({
                     "ok": True, "demo": DEMO, "usd_cny": llm.USD_CNY,
-                    "llm": {"model": llm.config()["model"], "base": llm.config()["base"],
-                            "key_set": llm.has_key()},
+                    "llm": {"model": text["model"], "base": text["base"],
+                            "key_set": text["ready"], "provider": text["channel"], "ready": text["ready"]},
                     "zhihu": zhihu.quota_hint(), "brand": "StudyOne",
                     "workspaces": list(workspaces.WORKSPACES),
-                    "vision": {key: vision[key] for key in ("channel", "model", "ready")},
+                    "text": {**{key: text[key] for key in ("channel", "model", "ready")},
+                             "provider": text["channel"], "connection_tested": False},
+                    "vision": {**{key: vision[key] for key in ("channel", "model", "ready")},
+                               "provider": vision["channel"], "connection_tested": False},
                     "config_revision": settings["revision"],
                 })
             if path == "/api/settings":
@@ -670,8 +843,24 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"error": "语音引擎仅限本机同源使用"}, 403)
                 import asr_service
                 return self.send_json(asr_service.service().status())
+            if path == "/api/media/status":
+                if not self.local_study():
+                    return self.send_json({"error": "媒体环境诊断仅限本机同源访问"}, 403)
+                if not _MEDIA_PROBE_SLOTS.acquire(blocking=False):
+                    return self.send_json({"error": "媒体环境检查正在进行", "code": "media_probe_busy"}, 429)
+                try:
+                    from course_capture_worker import media_preflight
+                    return self.send_json(media_preflight(require_asr=query.get("asr") == ["1"]))
+                finally:
+                    _MEDIA_PROBE_SLOTS.release()
             if path == "/api/workspaces/summary":
+                if not self.local_study():
+                    return self.send_json({"error": "工作区摘要仅限本机访问"}, 403)
                 return self.send_json(self.workspace_summary())
+            if path == "/api/backup/status":
+                if not self.local_study():
+                    return self.send_json({"error": "备份诊断仅限本机访问"}, 403)
+                return self.send_json(workspaces.backup_audit(Path(ROOT)))
             if path in ("/api/legacy/library", "/api/legacy/preview", "/api/legacy/pdf"):
                 if not self.local_study():
                     return self.send_json({"error": "旧库仅限本机"}, 403)
@@ -745,26 +934,40 @@ class Handler(SimpleHTTPRequestHandler):
     def workspace_summary(self):
         import study
         tasks = task_pool().summaries()
+        if self.local_study():
+            tasks += ingest_task_summaries(self.context("code"))
         result = {}
         for ws in workspaces.WORKSPACES:
             context = self.context(ws)
             if ws == "code":
-                rows = study.sessions(context) if self.local_study() else []
-                item = {"course_count": len(study.courses()), "active_sessions": len(rows),
-                        "recent": [{"course_id": row["course_id"], "session_id": row["session_id"]}
-                                   for row in rows[:5]]}
+                rows = recent_course_sessions(context) if self.local_study() else []
+                count = len(study.courses())
+                if self.local_study():
+                    for path in (context.state / "tracks").glob("*/release.json"):
+                        try:
+                            with course_tracks.CourseTrack(context, path.parent.name).release() as (_, _, graph):
+                                count += len(graph.get("nodes", []))
+                        except (ValueError, OSError):
+                            continue
+                item = {"course_count": count, "active_sessions": len(rows),
+                        "recent": rows[:5]}
             else:
                 rows = context.documents()
                 item = {"doc_count": len(rows),
-                        "recent": [{k: row[k] for k in ("doc_id", "name", "updated")} for row in rows[:5]]}
+                        "recent": [{**{k: row[k] for k in ("doc_id", "name", "updated")},
+                                    "last_accessed": row.get("last_accessed", row["updated"])} for row in rows[:5]]}
             item["tasks"] = {state: sum(row["workspace"] == ws and row["status"] == state for row in tasks)
                              for state in ("queued", "running", "failed")}
             result[ws] = item
         root = Path(ROOT)
-        return {"workspaces": result,
-                "legacy": {"available": (root / "papers").is_dir(),
-                           "pdf_count": sum(p.suffix.lower() == ".pdf" for p in (root / "papers").rglob("*")),
-                           "store_count": len(list((root / "store").glob("*.json")))}}
+        legacy = (
+            {"available": (root / "papers").is_dir(),
+             "pdf_count": sum(p.suffix.lower() == ".pdf" for p in (root / "papers").rglob("*")),
+             "store_count": len(list((root / "store").glob("*.json")))}
+            if self.local_study()
+            else {"available": False, "pdf_count": 0, "store_count": 0}
+        )
+        return {"workspaces": result, "legacy": legacy}
 
     def task_get(self, path, query):
         if not self.local_study():
@@ -775,9 +978,19 @@ class Handler(SimpleHTTPRequestHandler):
         track = query.get("track", [None])[0]
         pool = task_pool()
         if path == "/api/tasks":
-            rows = [row for row in pool.summaries(workspace)
-                    if self.task_matches_track(row["workspace"], row["doc_id"], track)]
-            return self.send_json({"tasks": rows})
+            all_scopes = query.get("scope") == ["all"]
+            rows = [task_links(row) for row in pool.summaries(workspace, active_only=query.get("active") == ["1"])
+                    if all_scopes or self.task_matches_track(row["workspace"], row["doc_id"], track)]
+            if all_scopes and workspace in (None, "code"):
+                rows.extend(ingest_task_summaries(self.context("code")))
+            if query.get("active") == ["1"]:
+                rows = [r for r in rows if r["status"] in ("queued", "running", "cancelling")]
+            rows.sort(key=lambda r: r.get("updated_at", 0), reverse=True)
+            limit, offset = int(query.get("limit", ["50"])[0]), int(query.get("offset", ["0"])[0])
+            if not 1 <= limit <= 200 or offset < 0:
+                raise ValueError("分页参数无效")
+            return self.send_json({"tasks": rows[offset:offset+limit], "offset": offset, "limit": limit,
+                                   "has_more": offset + limit < len(rows), "total": len(rows)})
         parts = path.split("/")
         if len(parts) == 4 and parts[2] == "tasks":
             cursor = int(query.get("cursor", ["0"])[0])
@@ -844,8 +1057,17 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json({"sessions": [study.public_session(row) for row in study.sessions(context, course)]})
         if parts == ["roadmap"]:
             return self.send_json(study.course_index(context)["skill_graph"] if scoped else study.skill_graph(context))
-        if scoped and len(parts) == 2 and parts[0] == "sessions":
-            return self.send_json(study.public_session(study.session(context, parts[1])))
+        if parts == ["youtube", "supplement"]:
+            if scoped:
+                return self.send_json({"error": "课程空间请直接导入 YouTube 讲次"}, 400)
+            import youtube_ingest
+            if course:
+                return self.send_json({"supplement": youtube_ingest.get_supplement(context, course)})
+            return self.send_json({"supplements": youtube_ingest.list_supplements(context)})
+        if len(parts) == 2 and parts[0] == "sessions":
+            row = study.session(context, parts[1])
+            touch_session_access(context, parts[1])
+            return self.send_json(study.public_session(row))
         if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "export-markdown":
             markdown = study.export_markdown(study.session(context, parts[1])).encode("utf-8")
             self.send_response(200)
@@ -1160,6 +1382,20 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json({"error": "课程路线通过已发布框架管理"}, 400)
             study.save_roadmap(context, payload)
             return self.send_json(study.skill_graph(context))
+        if parts == ["youtube", "supplement"]:
+            if scoped:
+                return self.send_json({"error": "课程空间请直接导入 YouTube 讲次"}, 400)
+            import youtube_ingest
+            body = payload if isinstance(payload, dict) else {}
+            if body.get("remove"):
+                return self.send_json(youtube_ingest.delete_supplement(context, body.get("course_id") or ""))
+            rec = youtube_ingest.set_supplement(
+                context,
+                body.get("course_id") or "",
+                body.get("url") or "",
+                body.get("title") or "",
+            )
+            return self.send_json({"ok": True, "supplement": rec})
         if parts == ["sessions"]:
             return self.send_json(study.public_session(study.save_session(context, payload)))
         if len(parts) == 3 and parts[0] == "sessions":
@@ -1265,7 +1501,6 @@ class Handler(SimpleHTTPRequestHandler):
 
     def dispatch_post(self, route, payload):
         if route == "/api/discussion":
-            import discussion
             return discussion.handle(self, payload)
         if route == '/api/export-notes':
             from urllib.parse import parse_qs, quote
@@ -1372,6 +1607,10 @@ class Handler(SimpleHTTPRequestHandler):
             if route == "/api/paper/delete":
                 return self.send_json(delete_paper(payload))
             if route == "/api/explain":
+                if "stream" in payload and type(payload["stream"]) is not bool:
+                    raise ValueError("流式选项必须为布尔值")
+                if payload.get("stream") and not self.local_study():
+                    return self.send_json({"error": "流式讲解仅限本机同源使用"}, 403)
                 sha, full, rel = paper_sha(payload)
                 parsed = reader_parse(payload, sha, full)
                 idx = payload.get('idx')
@@ -1382,6 +1621,8 @@ class Handler(SimpleHTTPRequestHandler):
                 key = paragraph_explain.cache_key(sources,cfg)
                 with _STORE_LOCK:
                     cached = ((store.load(sha) or {}).get('paragraph_explanations') or {}).get(key)
+                if payload.get("stream"):
+                    return self.stream_explanation(sources, cfg, sha, rel, cached)
                 if cached:
                     return self.send_json({'explanation':cached,'cached':True})
                 result = paragraph_explain.complete(sources,cfg)
@@ -1401,7 +1642,7 @@ class Handler(SimpleHTTPRequestHandler):
             if route == "/api/ask-check":
                 sha, _full, rel = paper_sha(payload)
                 with _STORE_LOCK:
-                    book = store.load(sha) or {}
+                    book = discussion.public_book(store.load(sha) or {})
                 record = next((r for r in book.get("asks",[]) if r.get("id")==payload.get("ask_id")), None)
                 if not record:
                     return self.send_json({"error":"追问记录不存在或已删除"},400)
@@ -1410,7 +1651,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if cached:return self.send_json({"review":cached,"cached":True})
                 result = ask_check.review(record)
                 with _STORE_LOCK:
-                    current = store.load(sha) or {}
+                    current = discussion.public_book(store.load(sha) or {})
                     if not any(r.get("id")==record["id"] for r in current.get("asks",[])):
                         return self.send_json({"error":"该记录已被删除，核查结果未保存"},400)
                     store.merge(sha,{"ask_review":result},path=rel)
@@ -1460,6 +1701,10 @@ class Handler(SimpleHTTPRequestHandler):
 
 def main():
     addr = (HOST, PORT)
+    root = Path(ROOT).resolve()
+    workspaces.legacy_reconcile_deletes(root)
+    for name in ("literature", "books"):
+        workspaces.WorkspaceContext(name, root).reconcile_deletes()
     task_pool()
     if not DEMO and HOST in ("localhost", "127.0.0.1"):
         context = workspaces.WorkspaceContext("code", Path(ROOT).resolve())

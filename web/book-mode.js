@@ -4,6 +4,10 @@ const BookMode = (() => {
 
   let view, session;
   const outlineLead = 0.025;
+  const SUMMARY_LIMIT = 6000;
+  const RECAP_LIMIT = 8000;
+  const EVIDENCE_LIMIT = 30;
+  const chapterDrafts = new Map();
 
   function cleanText(value) {
     return typeof value === 'string' ? value.replace(/\u00ad/g, '').replace(/\s+/g, ' ').trim() : '';
@@ -202,6 +206,7 @@ const BookMode = (() => {
 
   function reset() {
     session = undefined;
+    chapterDrafts.clear();
     applyMode();
     view?.overview.replaceChildren();
     view?.route.replaceChildren();
@@ -362,6 +367,23 @@ const BookMode = (() => {
     return existing || { summary: '', recap: '', evidence_pages: [node.page], updated_at: 0 };
   }
 
+  function validateChapterRecap(update) {
+    const errors = [];
+    if (typeof update.summary === 'string' && update.summary.length > SUMMARY_LIMIT) {
+      errors.push(`小结超出上限（${update.summary.length}/${SUMMARY_LIMIT} 字）`);
+    }
+    if (typeof update.recap === 'string' && update.recap.length > RECAP_LIMIT) {
+      errors.push(`复述超出上限（${update.recap.length}/${RECAP_LIMIT} 字）`);
+    }
+    if (Array.isArray(update.evidence_pages)) {
+      const uniquePages = [...new Set(update.evidence_pages.map(Number).filter(n => Number.isInteger(n) && n > 0))];
+      if (uniquePages.length > EVIDENCE_LIMIT) {
+        errors.push(`证据页超出上限（${uniquePages.length}/${EVIDENCE_LIMIT} 页）`);
+      }
+    }
+    return errors;
+  }
+
   function saveChapterRecap(node, update) {
     const key = chapterKey(node);
     const prev = getChapterRecap(node);
@@ -370,17 +392,22 @@ const BookMode = (() => {
       : prev.evidence_pages;
     session.recaps = session.recaps || {};
     session.recaps[key] = {
-      summary: typeof update.summary === 'string' ? update.summary.slice(0, 6000) : prev.summary,
-      recap: typeof update.recap === 'string' ? update.recap.slice(0, 8000) : prev.recap,
-      evidence_pages: pages.length ? pages.slice(0, 30) : [node.page],
+      summary: typeof update.summary === 'string' ? update.summary.slice(0, SUMMARY_LIMIT) : prev.summary,
+      recap: typeof update.recap === 'string' ? update.recap.slice(0, RECAP_LIMIT) : prev.recap,
+      evidence_pages: pages.length ? pages.slice(0, EVIDENCE_LIMIT) : [node.page],
       updated_at: Date.now(),
     };
-    return save();
+    const ok = save();
+    if (ok) chapterDrafts.delete(key);
+    return ok;
   }
 
   function renderChapterRecap(node) {
     const box = element('section', '', 'book-recap-card');
-    const data = getChapterRecap(node);
+    const key = chapterKey(node);
+    const savedData = getChapterRecap(node);
+    const draftData = chapterDrafts.get(key);
+    const data = draftData || savedData;
     const startP = node.page;
     const endP = chapterEndPage(node);
 
@@ -394,14 +421,29 @@ const BookMode = (() => {
 
     const head = element('div', '', 'book-recap-head');
     head.append(element('strong', '本章小结与复述'));
-    const stat = element('small', data.updated_at ? '已保存' : '', 'book-save-status');
+    const stat = element('small', draftData ? '未保存草稿（跨章已保留）' : (savedData.updated_at ? '已保存' : ''), 'book-save-status');
     stat.setAttribute('role', 'status');
     head.append(stat);
     box.append(head);
 
     const evRow = element('div', '', 'book-recap-evidence');
+    function syncDraft(customStatus) {
+      chapterDrafts.set(key, {
+        summary: sumInput.value,
+        recap: recapInput.value,
+        evidence_pages: [...evidencePages],
+      });
+      updateCounters();
+      if (customStatus) {
+        stat.textContent = customStatus;
+      } else {
+        const errors = validateChapterRecap({ summary: sumInput.value, recap: recapInput.value, evidence_pages: evidencePages });
+        stat.textContent = errors.length ? `未保存：${errors.join('；')}` : '未保存草稿（跨章会自动保留）';
+      }
+    }
+
     function renderEvidenceChips() {
-      evRow.replaceChildren(element('span', '原文证据页：', 'book-recap-label'));
+      evRow.replaceChildren(element('span', `原文证据页（${evidencePages.length}/${EVIDENCE_LIMIT}）：`, 'book-recap-label'));
       for (const p of evidencePages) {
         evRow.append(jump(p, `第 ${p} 页`, 'book-ev-chip'));
       }
@@ -410,26 +452,31 @@ const BookMode = (() => {
       pinBtn.onclick = () => {
         const cur = typeof currentReadingPage === 'function' ? currentReadingPage() : startP;
         if (Number.isInteger(cur) && cur > 0 && !evidencePages.includes(cur)) {
+          if (evidencePages.length >= EVIDENCE_LIMIT) {
+            stat.textContent = `最多标记 ${EVIDENCE_LIMIT} 个证据页，无法继续添加第 ${cur} 页`;
+            return;
+          }
           evidencePages = [...evidencePages, cur].sort((a, b) => a - b);
           renderEvidenceChips();
-          stat.textContent = `已标记第 ${cur} 页（点击保存持久化）`;
+          syncDraft(`已标记第 ${cur} 页（点击保存持久化）`);
         }
       };
       evRow.append(pinBtn);
     }
-    renderEvidenceChips();
-    box.append(evRow);
 
-    const sumLabel = element('label', '核心概念 / 公式小结', 'book-recap-field');
+    const sumLabel = element('label', '', 'book-recap-field');
+    const sumCounter = element('small', '', 'book-save-status');
+    sumLabel.append(element('span', '核心概念 / 公式小结 '), sumCounter);
     const sumInput = element('textarea');
     sumInput.id = 's1-chapter-summary-text';
     sumInput.rows = 3;
     sumInput.placeholder = '记录核心概念与公式…';
     sumInput.value = data.summary || '';
     sumLabel.append(sumInput);
-    box.append(sumLabel);
 
-    const recapLabel = element('label', '闭卷复述', 'book-recap-field');
+    const recapLabel = element('label', '', 'book-recap-field');
+    const recapCounter = element('small', '', 'book-save-status');
+    recapLabel.append(element('span', '闭卷复述 '), recapCounter);
     const voiceSlot = element('div', '', 'book-recap-voice-slot');
     const recapInput = element('textarea');
     recapInput.id = 's1-chapter-recap-text';
@@ -437,7 +484,17 @@ const BookMode = (() => {
     recapInput.placeholder = '用自己的话复述本章主线…';
     recapInput.value = data.recap || '';
     recapLabel.append(voiceSlot, recapInput);
-    box.append(recapLabel);
+
+    function updateCounters() {
+      sumCounter.textContent = `${sumInput.value.length} / ${SUMMARY_LIMIT}`;
+      recapCounter.textContent = `${recapInput.value.length} / ${RECAP_LIMIT}`;
+    }
+    updateCounters();
+    renderEvidenceChips();
+    box.append(evRow, sumLabel, recapLabel);
+
+    sumInput.oninput = () => syncDraft();
+    recapInput.oninput = () => syncDraft();
 
     if (globalThis.StudyOneVoice?.attach) {
       const chWords = [node.title, ...node.children.slice(0, 8).map(c => topicTitle(c.title))].filter(Boolean);
@@ -453,23 +510,27 @@ const BookMode = (() => {
     const saveBtn = element('button', '保存本章小结', 'book-jump');
     saveBtn.type = 'button';
     saveBtn.onclick = () => {
-      const ok = saveChapterRecap(node, {
-        summary: sumInput.value,
-        recap: recapInput.value,
-        evidence_pages: evidencePages,
-      });
+      const payload = { summary: sumInput.value, recap: recapInput.value, evidence_pages: evidencePages };
+      const errors = validateChapterRecap(payload);
+      if (errors.length) {
+        syncDraft(`未保存：${errors.join('；')}，请精简后再保存`);
+        return;
+      }
+      const ok = saveChapterRecap(node, payload);
       stat.textContent = ok ? '✓ 本章小结与证据页已保存' : '保存失败';
     };
 
     const doneBtn = element('button', completed(node) ? '✓ 已完成本章' : '保存并完成本章', 'book-jump book-recap-done');
     doneBtn.type = 'button';
     doneBtn.onclick = () => {
+      const payload = { summary: sumInput.value, recap: recapInput.value, evidence_pages: evidencePages };
+      const errors = validateChapterRecap(payload);
+      if (errors.length) {
+        syncDraft(`未保存：${errors.join('；')}，请精简后再保存`);
+        return;
+      }
       session.completed.add(chapterKey(node));
-      const ok = saveChapterRecap(node, {
-        summary: sumInput.value,
-        recap: recapInput.value,
-        evidence_pages: evidencePages,
-      });
+      const ok = saveChapterRecap(node, payload);
       doneBtn.textContent = '✓ 已完成本章';
       stat.textContent = ok ? '✓ 已保存并标记本章完成' : '保存失败';
       if (view?.progressLabel) updateRouteProgress(node);

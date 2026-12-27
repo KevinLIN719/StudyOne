@@ -65,7 +65,7 @@ def context_sources(parsed, payload):
     if not isinstance(context, dict):
         raise ValueError('图表上下文格式无效')
     candidates = ([context['caption']] if context.get('caption') else []) + (context.get('paragraphs') or [])[:8]
-    by_idx = {p.get('i', i): p for i, p in enumerate(parsed['paras'])}
+    by_idx = {p.get('i', i): p for i, p in enumerate(parsed.get('paras') or [])}
     sources = []
     seen = set()
     for candidate in candidates:
@@ -177,7 +177,7 @@ def explain(path, parsed, payload):
         scale = min(2, 2048 / max(clip.width, clip.height))
         context = payload.get('context') or {}
         caption_idx = (context.get('caption') or {}).get('idx') if isinstance(context, dict) else None
-        caption = next((p for i, p in enumerate(parsed['paras'])
+        caption = next((p for i, p in enumerate(parsed.get('paras') or [])
                         if p.get('i', i) == caption_idx and p['kind'] == 'caption'), None)
         native_caption = None
         if isinstance(context, dict) and context.get('item_id'):
@@ -194,6 +194,13 @@ def explain(path, parsed, payload):
                                                        else doc[region['page']-1].rect.height)
                                                      for n, v in enumerate(region['bounds'])]}
                     for region in item['regions']]}
+                if item.get('geometry_isolated') and payload.get('manual') is not True:
+                    corrected = refined_location_bounds(page, bounds, caption)
+                    if corrected:
+                        bounds = corrected
+                        clip = m1_parse.pymupdf.Rect(bounds[0]*r.width, bounds[1]*r.height,
+                                                   bounds[2]*r.width, bounds[3]*r.height)
+                        scale = min(2, 2048 / max(clip.width, clip.height))
         geometry_partial = None if payload.get('manual') is True else selection_is_partial(page, bounds, caption)
         pix = page.get_pixmap(matrix=m1_parse.pymupdf.Matrix(scale, scale), clip=clip, alpha=False)
         data_url = 'data:image/png;base64,' + base64.b64encode(pix.tobytes('png')).decode('ascii')

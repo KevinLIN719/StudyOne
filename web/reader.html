@@ -508,11 +508,23 @@
 <link rel="stylesheet" href="/studyone-shell.css">
 <link rel="stylesheet" href="/settings-center.css">
 <style>
-.s1-reader-nav { display:inline-flex; align-items:center; gap:2px; border:0; padding:0; }
-.s1-rnav-link { padding:3px 8px; text-decoration:none; color:var(--muted); font-size:12.5px; }
+.s1-reader-nav { display:inline-flex; align-items:center; gap:2px; border:0; padding:0; flex:0 0 auto; flex-wrap:nowrap; white-space:nowrap; }
+.s1-rnav-link { display:inline-flex; align-items:center; flex:0 0 auto; padding:3px 7px; text-decoration:none; color:var(--muted); font-size:12.5px; white-space:nowrap; word-break:keep-all; }
 .s1-rnav-link:hover { color:var(--ink); background:var(--button-soft); }
 .s1-rnav-link[aria-current="page"] { color:var(--ink); background:var(--button-soft); font-weight:600; }
+#bar [hidden], #pages [hidden] { display:none !important; }
+#upload-pdf-btn { padding:4px 10px; border:1px solid var(--line); background:var(--paper, #fff); color:var(--ink); cursor:pointer; font:inherit; white-space:nowrap; }
+.s1-empty-library { padding:32px 24px; max-width:460px; text-align:center; display:flex; flex-direction:column; align-items:center; gap:12px; }
+.s1-empty-library p { margin:0; line-height:1.65; }
+.s1-inline-set-btn { margin-left:6px; padding:2px 8px; font:inherit; font-size:12px; border:1px solid var(--line); background:var(--paper, #fff); color:var(--ink); cursor:pointer; white-space:nowrap; vertical-align:baseline; }
 body[data-workspace="books"] :is(#zh-drawer, #repro-workbench, #paper-compare-btn) { display:none !important; }
+.nb-disc-drawer > summary { cursor:pointer; font-weight:600; color:var(--ink); list-style-position:outside; margin-left:14px; }
+.nb-disc-turns { margin:6px 0 0 10px; padding-left:10px; border-left:2px solid var(--line); display:flex; flex-direction:column; gap:6px; }
+.nb-disc-turn > summary { cursor:pointer; font-size:12.5px; color:var(--ink); }
+.nb-disc-turn > p { margin:4px 0 6px; font-size:12.5px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.pdf-link-layer { position:absolute; inset:0; pointer-events:none; z-index:4; }
+.pdf-link-annot { position:absolute; pointer-events:auto; display:block; border-radius:2px; text-decoration:none; background:transparent; transition:background .12s; }
+.pdf-link-annot:hover { background:rgba(37, 99, 235, 0.14); outline:1px solid rgba(37, 99, 235, 0.45); }
 </style>
 </head>
 <body>
@@ -532,7 +544,9 @@ body[data-workspace="books"] :is(#zh-drawer, #repro-workbench, #paper-compare-bt
       </div>
     </details>
     <a href="/study.html" target="_blank" rel="noopener" style="color:inherit" hidden>Tutor 学习</a>
-    <select id="pick"></select>
+    <select id="pick" aria-label="选择已导入的 PDF 文档"></select>
+    <input id="pdf-file-input" type="file" accept=".pdf,application/pdf" hidden>
+    <button type="button" id="upload-pdf-btn" title="从本机选择 PDF 文件导入当前工作区">选择 PDF</button>
     <button id="go">解析</button>
     <button id="zout">−</button>
     <button id="zin">＋</button>
@@ -641,7 +655,7 @@ body[data-workspace="books"] :is(#zh-drawer, #repro-workbench, #paper-compare-bt
   <div id="notespane" class="pane">
     <div class="entry-actions"><button id="entry-new" class="primary">＋ 新建笔记</button><button id="entry-review">整理读后回顾</button><button id="entry-undo" disabled>撤销删除</button></div>
     <div class="notebook-tools">
-      <input id="notebook-query" type="search" placeholder="搜索笔记、问题和原文" aria-label="搜索阅读记录">
+      <input id="notebook-query" type="search" placeholder="搜索" aria-label="搜索阅读记录">
       <select id="notebook-kind" aria-label="筛选阅读记录">
         <option value="">全部</option><option>个人批注</option><option>待定位</option>
         <option>书签</option><option>讨论</option><option>图表</option>
@@ -695,9 +709,54 @@ const statsEl = $("#stats");
 let state = { paras: [], sizes: {}, zoom: 1, sel: -1, doc: null, fitW: 0, summary: null, drawn: new Set(), obs: null,
   annots: {}, annoTotal: 0, annoDone: 0, annoFail: 0, annoToken: 0,
   path: "", sha: "", notes: [], asks: [], highlights: [], trUnderline: null, meta: null, fromCache: false, layout: null,
-  usage: null, statsBase: "", modelName: "", usdCny: 7.1 }; // Overridden by /api/health
+  usage: null, statsBase: "", modelName: "", usdCny: 7.1, textModelReady: null }; // Overridden by /api/health
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdf.worker.min.js";
+
+function syncReaderLibraryUi(isEmpty) {
+  const goBtn = $("#go");
+  const pick = $("#pick");
+  const uploadBtn = $("#upload-pdf-btn");
+  if (pick) pick.disabled = Boolean(isEmpty);
+  if (goBtn) {
+    goBtn.hidden = Boolean(isEmpty);
+    goBtn.disabled = Boolean(isEmpty);
+  }
+  if (uploadBtn) {
+    if (globalThis.paperPrismDemo) {
+      uploadBtn.hidden = true;
+    } else {
+      uploadBtn.classList.toggle("primary", Boolean(isEmpty));
+    }
+  }
+  if (!state.doc && !state.path && pagesEl && !pagesEl.querySelector(".page")) {
+    if (isEmpty) {
+      pagesEl.innerHTML = '<div class="s1-empty-library">' +
+        '<p class="hint">当前工作区暂无 PDF。点击下方按钮选择本机 PDF（也支持直接拖入页面），或在左上 StudyOne 菜单从旧库复制。</p>' +
+        (globalThis.paperPrismDemo ? '' : '<button type="button" class="primary" data-trigger-pdf-pick>选择 PDF</button>') +
+        '</div>';
+    } else {
+      pagesEl.innerHTML = '<p class="hint" style="padding:24px">在上方选择文档并点击「解析」，或点击「选择 PDF」导入新文件</p>';
+    }
+  }
+}
+
+function isModelSettingError(msg) {
+  return /API\s*key|未配置|密钥|认证|登录|设置/i.test(String(msg || ""));
+}
+
+function normalizeReaderErrText(raw) {
+  const s = String(raw || "");
+  return globalThis.StudyOneWorkspace?.normalizeModelErrorText
+    ? globalThis.StudyOneWorkspace.normalizeModelErrorText(s)
+    : s.replace(/点右上角「设置」填进去/g, "点击「打开设置」或在左上 StudyOne 菜单打开「设置」填写").replace(/右上角「?设置」?/g, "左上 StudyOne 菜单「设置」");
+}
+
+function settingsActionBtnHtml() {
+  const sb = $("#setbtn");
+  if (!sb || sb.disabled || sb.style?.display === "none") return "";
+  return ' <button type="button" class="s1-inline-set-btn" data-open-settings>打开设置</button>';
+}
 
 async function loadList() {
   const r = await fetch("/api/papers");
@@ -708,10 +767,12 @@ async function loadList() {
   if (!rows.length) {
     const empty = document.createElement("option");
     empty.value = "";
-    empty.textContent = "暂无文档 · 拖入 PDF 或在 StudyOne 菜单从旧库复制";
+    empty.textContent = "暂无文档";
     pick.appendChild(empty);
+    syncReaderLibraryUi(true);
     return;
   }
+  syncReaderLibraryUi(false);
   rows.forEach((p) => {
     if (globalThis.StudyOneWorkspace && p.doc_id) StudyOneWorkspace.rememberDocument(p);
     const o = document.createElement("option");
@@ -747,15 +808,47 @@ async function importPdf(file) {
   const data = await res.json();
   if (data.error) { statsEl.textContent = "导入失败：" + data.error; return; }
   const pick = $("#pick");
+  [...pick.options].filter((o) => !o.value).forEach((o) => o.remove());
   let opt = [...pick.options].find((o) => o.value === data.path);
   if (!opt) {
     opt = document.createElement("option");
     opt.value = data.path;
+    if (data.doc_id) opt.dataset.docId = data.doc_id;
     opt.textContent = `${data.name} · ${data.kb} KB`;
     pick.insertBefore(opt, pick.firstChild);
   }
   pick.value = data.path;
+  syncReaderLibraryUi(false);
   await run();
+}
+
+function bindPdfPicker() {
+  const fileInput = $("#pdf-file-input");
+  const uploadBtn = $("#upload-pdf-btn");
+  const openPicker = () => {
+    if (fileInput && !globalThis.paperPrismDemo) fileInput.click();
+  };
+  if (uploadBtn) uploadBtn.addEventListener("click", openPicker);
+  if (fileInput) {
+    fileInput.addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (file) await importPdf(file);
+    });
+  }
+  document.addEventListener("click", (e) => {
+    const pickTrigger = e.target?.closest?.("[data-trigger-pdf-pick]");
+    if (pickTrigger) {
+      e.preventDefault();
+      openPicker();
+      return;
+    }
+    const setTrigger = e.target?.closest?.("[data-open-settings]");
+    if (setTrigger) {
+      e.preventDefault();
+      openSettings();
+    }
+  });
 }
 
 function bindDrop() {
@@ -783,8 +876,13 @@ function bindDrop() {
 function warnBar(msg) {
   const el = $("#stats");
   if (!el) return;
+  const clean = normalizeReaderErrText(msg);
   el.classList.add("warnstats");
-  el.textContent = msg;
+  if (isModelSettingError(clean) && settingsActionBtnHtml()) {
+    el.innerHTML = escapeHtml(clean) + settingsActionBtnHtml();
+  } else {
+    el.textContent = clean;
+  }
   clearTimeout(warnBar._t);
   warnBar._t = setTimeout(() => el.classList.remove("warnstats"), 8000);
 }
@@ -988,6 +1086,7 @@ async function openSelectedPaper() {
   state.summary = null; state.annots = {}; state.notes = []; state.asks = []; state.entries = [];
   state.highlights = []; state.trUnderline = null;
   if (typeof hideHighlightPopover === "function") hideHighlightPopover();
+  if (typeof window !== "undefined" && typeof window.__s1ResetTranslateContext === "function") window.__s1ResetTranslateContext(true);
   if (typeof resetNotebook === "function") resetNotebook();
   $('#pbody').innerHTML = '<p class="hint">点击段落查看</p>';
   $('#askq').value = questionDrafts.get(path) || '';
@@ -1103,6 +1202,11 @@ async function restoreBundle(b, openToken = state.annoToken, fresh = false) {
   state.usage = b.usage || null;
   if (readingByRegion()) {
     state.statsBase = localReadingStatus();
+    refreshStats();
+    return;
+  }
+  if (state.textModelReady === false) {
+    state.statsBase = (fresh ? "实时解析" : "从本地书库恢复") + " · 未配置文本模型（保留本地阅读）";
     refreshStats();
     return;
   }
@@ -1280,7 +1384,7 @@ async function drawPage(pno) {
   if (pageRenders.has(wrap)) return pageRenders.get(wrap);
   const task = renderPageContents(pno, wrap).catch(error => {
     if (!wrap.isConnected) return;
-    wrap.querySelectorAll('canvas,.hit,.textLayer').forEach(el=>el.remove());
+    wrap.querySelectorAll('canvas,.hit,.textLayer,.pdf-link-layer').forEach(el=>el.remove());
     console.warn('页面绘制失败',pno,error);
     warnBar('第 '+pno+' 页绘制失败，请重新跳转到本页重试。');
   }).finally(()=>pageRenders.delete(wrap));
@@ -1319,11 +1423,11 @@ async function renderPageContents(pno, wrap) {
       wrap.appendChild(el);
     });
   });
+  const cssViewport = page.getViewport({ scale: state.zoom });
   if (typeof pdfjsLib !== "undefined" && typeof pdfjsLib.renderTextLayer === "function" && typeof page.getTextContent === "function") {
     try {
       const textLayer = document.createElement("div");
       textLayer.className = "textLayer";
-      const cssViewport = page.getViewport({ scale: state.zoom });
       textLayer.style.setProperty("--scale-factor", String(state.zoom));
       wrap.appendChild(textLayer);
       const textContent = await page.getTextContent();
@@ -1337,6 +1441,69 @@ async function renderPageContents(pno, wrap) {
         if (task?.promise) await task.promise;
       }
     } catch { /* fallback cleanly when page has no text stream */ }
+  }
+  if (typeof page.getAnnotations === "function") {
+    try {
+      const annots = await page.getAnnotations();
+      if (doc === state.doc && wrap.isConnected && Array.isArray(annots)) {
+        const links = annots.filter(a => a && a.subtype === "Link" && Array.isArray(a.rect) && a.rect.length === 4 && (a.url || a.dest));
+        if (links.length) {
+          const linkLayer = document.createElement("div");
+          linkLayer.className = "pdf-link-layer";
+          for (const a of links) {
+            const box = typeof cssViewport.convertToViewportRectangle === "function"
+              ? cssViewport.convertToViewportRectangle(a.rect)
+              : null;
+            if (!box || box.length < 4) continue;
+            const left = Math.min(box[0], box[2]);
+            const top = Math.min(box[1], box[3]);
+            const width = Math.abs(box[2] - box[0]);
+            const height = Math.abs(box[3] - box[1]);
+            if (width < 2 || height < 2) continue;
+            let safeUrl = null;
+            if (a.url) {
+              try {
+                const parsed = new URL(String(a.url));
+                if (parsed.protocol === "http:" || parsed.protocol === "https:") safeUrl = parsed.href;
+              } catch {}
+            }
+            if (!safeUrl && !a.dest) continue;
+            const anchor = document.createElement("a");
+            anchor.className = "pdf-link-annot";
+            anchor.style.left = left + "px";
+            anchor.style.top = top + "px";
+            anchor.style.width = width + "px";
+            anchor.style.height = height + "px";
+            if (safeUrl) {
+              anchor.href = safeUrl;
+              anchor.target = "_blank";
+              anchor.rel = "noopener noreferrer";
+              anchor.title = safeUrl;
+              anchor.addEventListener("click", ev => {
+                if (hasPdfTextSelection()) { ev.preventDefault(); return; }
+                ev.stopPropagation();
+              });
+            } else {
+              anchor.href = "#";
+              anchor.title = "跳转到文内对应位置";
+              anchor.addEventListener("click", async ev => {
+                ev.preventDefault();
+                if (hasPdfTextSelection()) return;
+                ev.stopPropagation();
+                try {
+                  const destArr = typeof a.dest === "string" ? await doc.getDestination(a.dest) : a.dest;
+                  if (!Array.isArray(destArr) || destArr[0] == null) return;
+                  const pageIdx = Number.isInteger(destArr[0]) ? destArr[0] : await doc.getPageIndex(destArr[0]);
+                  if (Number.isInteger(pageIdx) && pageIdx >= 0) gotoPage(pageIdx + 1);
+                } catch {}
+              });
+            }
+            linkLayer.appendChild(anchor);
+          }
+          if (linkLayer.childNodes.length) wrap.appendChild(linkLayer);
+        }
+      }
+    } catch { /* ignore pages without annotations */ }
   }
   paintPageHighlights(wrap, pno);
   paintPageTranslateUnderline(wrap, pno);
@@ -1957,13 +2124,14 @@ async function annotateAll(force = false) {
 
   const batches = [];
   for (let k = 0; k < idxs.length; k += 4) batches.push(idxs.slice(k, k + 4));
+  let stopDeterministic = false;
 
   const worker = async () => {
-    while (batches.length) {
+    while (batches.length && !stopDeterministic) {
       if (token !== state.annoToken || readingByRegion()) return;
       const batch = batches.shift();
       let data = null;
-      for (let attempt = 0; attempt < 2 && !data; attempt++) {
+      for (let attempt = 0; attempt < 2 && !data && !stopDeterministic; attempt++) {
         if (!currentSession(path, token) || readingByRegion()) return;
         try {
           const res = await fetch("/api/annotate", {
@@ -1973,9 +2141,21 @@ async function annotateAll(force = false) {
           });
           const d = await res.json();
           if (!currentSession(path, token)) return;
-          if (!res.ok || d.error) throw new Error(d.error);
+          if (!res.ok || d.error) {
+            if (res.status >= 400 && res.status < 500) {
+              stopDeterministic = true;
+              batches.length = 0;
+              if (res.status === 400 && /密钥|模型|配置/.test(String(d.error || ""))) {
+                state.textModelReady = false;
+              }
+              warnBar(`逐段批注已停止：${d.error || `HTTP ${res.status}`}`);
+              break;
+            }
+            throw new Error(d.error);
+          }
           data = d;
         } catch (err) {
+          if (stopDeterministic) break;
           if (attempt === 0) await new Promise((r) => setTimeout(r, 600));
         }
       }
@@ -2081,7 +2261,10 @@ async function summarize() {
       renderSummary(state.summary, state.summaryMeta);
       warnBar("摘要更新失败，已保留原摘要。" + String(err.message || err));
     } else {
-      card.innerHTML = '<p class="err">请求失败：' + escapeHtml(String(err)) + "</p>";
+      const rawErr = String(err?.message || err).replace(/点右上角「设置」填进去/g, "点击「打开设置」或在左上 StudyOne 菜单打开「设置」填写").replace(/右上角「?设置」?/g, "左上 StudyOne 菜单「设置」");
+      const setBtnEl = $("#setbtn");
+      const canSet = /API\s*key|未配置|密钥|认证|登录|设置/i.test(rawErr) && setBtnEl && !setBtnEl.disabled && setBtnEl.style?.display !== "none";
+      card.innerHTML = '<p class="err">请求失败：' + escapeHtml(rawErr) + (canSet ? ' <button type="button" class="s1-inline-set-btn" data-open-settings>打开设置</button>' : '') + "</p>";
     }
   } finally {
     if (currentSession(path, token)) $("#sum").disabled = false;
@@ -2179,8 +2362,10 @@ async function reproCheck() {
     if (!data.cached) { usageAdd(data.meta); saveStore({usage:state.usage},path); }
     if (reproResourceCacheKey($('#repro-discipline').value) === cacheKey) renderRepro(data.card,data.meta);
   } catch (err) {
-    if (state.path === path && state.annoToken === token && reproResourceCacheKey($('#repro-discipline').value) === cacheKey)
-      $('#reprocard').innerHTML = '<p class="err">'+escapeHtml(err.message || err)+'</p>';
+    if (state.path === path && state.annoToken === token && reproResourceCacheKey($('#repro-discipline').value) === cacheKey) {
+      const cleanErr = normalizeReaderErrText(err.message || err);
+      $('#reprocard').innerHTML = '<p class="err">' + escapeHtml(cleanErr) + (isModelSettingError(cleanErr) ? settingsActionBtnHtml() : '') + '</p>';
+    }
   } finally { button.disabled = false; }
 }
 $('#repro-evaluate').onclick = reproCheck;
@@ -2533,10 +2718,19 @@ $("#s1-hl-popover")?.addEventListener("click", async (e) => {
   if (delBtn && st.mode === "edit" && st.highlight) {
     const id = st.highlight.id;
     const pno = st.highlight.page;
-    state.highlights = (state.highlights || []).filter(h => h.id !== id);
+    const path = state.path, token = state.annoToken;
+    const prevHighlights = [...(state.highlights || [])];
+    state.highlights = prevHighlights.filter(h => h.id !== id);
     paintPageHighlights(pagesEl.querySelector(`.page[data-page="${pno}"]`), pno);
     hideHighlightPopover();
-    if (state.path) void saveStore({ del_highlight: id }, state.path);
+    if (path) {
+      void saveStore({ del_highlight: id }, path).then(saved => {
+        if (!saved && currentSession(path, token)) {
+          state.highlights = prevHighlights;
+          paintPageHighlights(pagesEl.querySelector(`.page[data-page="${pno}"]`), pno);
+        }
+      });
+    }
     return;
   }
   const dot = e.target.closest?.(".s1-hl-dot");
@@ -2552,18 +2746,36 @@ $("#s1-hl-popover")?.addEventListener("click", async (e) => {
       rects: st.rects,
       ts: Date.now(),
     };
-    state.highlights = [...(state.highlights || []), item];
+    const path = state.path, token = state.annoToken;
+    const prevHighlights = [...(state.highlights || [])];
+    state.highlights = [...prevHighlights, item];
     paintPageHighlights(pagesEl.querySelector(`.page[data-page="${item.page}"]`), item.page);
     setTranslateUnderline(null);
     window.getSelection?.()?.removeAllRanges?.();
     hideHighlightPopover();
-    if (state.path) void saveStore({ highlight: item }, state.path);
+    if (path) {
+      void saveStore({ highlight: item }, path).then(saved => {
+        if (!saved && currentSession(path, token)) {
+          state.highlights = prevHighlights;
+          paintPageHighlights(pagesEl.querySelector(`.page[data-page="${item.page}"]`), item.page);
+        }
+      });
+    }
   } else if (st.mode === "edit" && st.highlight) {
     const updated = { ...st.highlight, color };
-    state.highlights = (state.highlights || []).map(h => h.id === updated.id ? updated : h);
+    const path = state.path, token = state.annoToken;
+    const prevHighlights = [...(state.highlights || [])];
+    state.highlights = prevHighlights.map(h => h.id === updated.id ? updated : h);
     paintPageHighlights(pagesEl.querySelector(`.page[data-page="${updated.page}"]`), updated.page);
     hideHighlightPopover();
-    if (state.path) void saveStore({ highlight: updated }, state.path);
+    if (path) {
+      void saveStore({ highlight: updated }, path).then(saved => {
+        if (!saved && currentSession(path, token)) {
+          state.highlights = prevHighlights;
+          paintPageHighlights(pagesEl.querySelector(`.page[data-page="${updated.page}"]`), updated.page);
+        }
+      });
+    }
   }
 });
 
@@ -2657,7 +2869,19 @@ pagesEl.addEventListener("click", (e) => {
   });
   let lastText = "";
   let lastContext = "";
+  let lastSelectionText = "";
   let reqSeq = 0;
+
+  window.__s1ResetTranslateContext = function resetTranslateContext(clearInput = false) {
+    lastContext = "";
+    lastSelectionText = "";
+    reqSeq += 1;
+    if (clearInput) {
+      lastText = "";
+      inp.value = "";
+      out.innerHTML = "";
+    }
+  };
 
   async function runTranslate(mode = "fast") {
     if (document.body.classList.contains("layout-no-translate")) return;
@@ -2677,7 +2901,8 @@ pagesEl.addEventListener("click", (e) => {
       const data = await res.json().catch(() => ({}));
       if (mySeq !== reqSeq) return;
       if (!res.ok || !data.ok) {
-        out.innerHTML = `<span class="hint" style="color:var(--s1-danger,#dc2626)">${escapeHtml(data.error || "翻译失败")}</span>`;
+        const cleanErr = normalizeReaderErrText(data.error || "翻译失败");
+        out.innerHTML = `<span class="hint" style="color:var(--s1-danger,#dc2626)">${escapeHtml(cleanErr)}</span>` + (isModelSettingError(cleanErr) ? settingsActionBtnHtml() : "");
         return;
       }
       const dictHtml = Array.isArray(data.dict) && data.dict.length
@@ -2700,6 +2925,7 @@ pagesEl.addEventListener("click", (e) => {
       setTranslateUnderline({ page: payload.page, rects: payload.rects });
     }
     lastContext = payload.context || "";
+    lastSelectionText = String(payload.text || "").trim();
     inp.value = payload.text;
     void runTranslate("fast");
   }
@@ -2730,6 +2956,12 @@ pagesEl.addEventListener("click", (e) => {
 
   pagesEl.addEventListener("mouseup", handlePdfSelection);
   pagesEl.addEventListener("dblclick", handlePdfSelection);
+  inp.addEventListener("input", () => {
+    if (inp.value.trim() !== lastSelectionText) {
+      lastContext = "";
+      lastSelectionText = "";
+    }
+  });
   inp.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -2812,6 +3044,9 @@ async function initDemo() {
   try {
     const d = await (await fetch("/api/health")).json();
     if (d.usd_cny) state.usdCny = Number(d.usd_cny) || state.usdCny;
+    if (d.text || d.llm) {
+      state.textModelReady = Boolean((d.text && d.text.ready) ?? (d.llm && d.llm.key_set));
+    }
     refreshStats();
     if (!d.demo) return;
     $("#delete-paper").hidden = true;
@@ -2825,9 +3060,16 @@ async function initDemo() {
 
 window.addEventListener('DOMContentLoaded', () => {
   if (globalThis.StudyOneWorkspace) StudyOneWorkspace.mountWorkspaceChrome();
+  bindPdfPicker();
   loadList();
   bindDrop();
   initDemo();
+  document.addEventListener("studyone:settings-saved", (ev) => {
+    const info = ev?.detail;
+    if (info) {
+      state.textModelReady = Boolean((info.effective_text && info.effective_text.ready) ?? info.key_set);
+    }
+  });
   renderTaskGuide();
 });
 </script>

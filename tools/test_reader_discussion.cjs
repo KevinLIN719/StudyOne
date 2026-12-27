@@ -65,7 +65,11 @@ class Element {
   assert(nodes['#askhist'].children[0].scrolled);
   assert.equal(context.state.asks[0].discussion_title,'topic');
   context.state.doc={getPage:async()=>({getViewport:({scale})=>({width:600*scale,height:800*scale}),render:()=>({promise:Promise.resolve()})})};
+  const beforeCropSends=requests.filter(r=>r.action==='send').length;
   await context.discussFigureRegion({page:2,bounds:[0.1,0.2,0.8,0.7]},'Figure 1');
+  assert.equal(requests.filter(r=>r.action==='send').length,beforeCropSends);
+  nodes['#askgo'].handlers.click({stopImmediatePropagation(){}});
+  await new Promise(resolve=>setImmediate(resolve));
   const cropped=requests.filter(r=>r.action==='send').at(-1);
   assert.equal(cropped.images[0].page,2);
   assert.deepEqual(Array.from(cropped.images[0].bounds),[0.1,0.2,0.8,0.7]);

@@ -1,6 +1,166 @@
+import re
+from statistics import median
+
 import m1_parse
 
 Rect = m1_parse.pymupdf.Rect
+
+
+def two_column_gutter(page, blocks):
+    """Require repeated, vertically paired text edges, not a page midpoint.
+
+    Short plot labels and captions alone cannot establish a document layout.
+    Full-width lines may coexist with columns (headings and spanning figures).
+    """
+    width = page.rect.width
+    def substantial(line):
+        text = ''.join(s['text'] for s in line['spans']).strip()
+        return len(text) + len(re.findall(r'[\u4e00-\u9fff]', text)) >= 40
+
+    lines = [Rect(line['bbox']) for block in blocks for line in block['lines']
+             if substantial(line)
+             and .23 * width <= Rect(line['bbox']).width <= .60 * width]
+    pairs = [(a, b) for a in lines for b in lines
+             if 8 <= b.x0 - a.x1 <= .12 * width
+             and a.x0 < .4 * width and b.x1 > .6 * width]
+    for a, b in pairs:
+        aligned = [(l, r) for l, r in pairs
+                   if abs(l.x1 - a.x1) <= 8 and abs(r.x0 - b.x0) <= 8]
+        # Separate rows prevent one caption/label pair from voting repeatedly.
+        if (len({round(l.y0 / 16) for l, _ in aligned}) >= 3
+                and len({round(r.y0 / 16) for _, r in aligned}) >= 3
+                and min(max(l.y0 for l, _ in aligned), max(r.y0 for _, r in aligned))
+                    - max(min(l.y0 for l, _ in aligned), min(r.y0 for _, r in aligned)) >= 64):
+            left = median(l.x1 for l, _ in aligned)
+            right = median(r.x0 for _, r in aligned)
+            crossing = [r for r in lines if r.x0 < left - 12 and r.x1 > right + 12]
+            if len(crossing) < min(len({tuple(l) for l, _ in aligned}),
+                                   len({tuple(r) for _, r in aligned})):
+                return left, right
+    return None
+
+
+def running_headers(page, blocks):
+    """Recognize repeated margin text using neighboring pages, read-only."""
+    def key(text):
+        return re.sub(r'\d+|\s+', '', text).casefold()
+
+    candidates = []
+    for block in blocks:
+        for line in block['lines']:
+            box = Rect(line['bbox'])
+            text = ''.join(s['text'] for s in line['spans']).strip()
+            if text and len(text) <= 100 and (box.y1 < page.rect.height * .10
+                                              or box.y0 > page.rect.height * .92):
+                candidates.append((box, key(text)))
+    if not candidates or page.parent is None:
+        return []
+    found = []
+    for n in range(max(0, page.number - 2), min(len(page.parent), page.number + 3)):
+        if n == page.number:
+            continue
+        for block in page.parent[n].get_text('dict').get('blocks', []):
+            for line in block.get('lines', []):
+                box = Rect(line['bbox'])
+                text = key(''.join(s['text'] for s in line['spans']).strip())
+                for candidate, value in candidates:
+                    if (value and value == text and abs(box.y0 - candidate.y0) < 5
+                            and abs(box.x0 - candidate.x0) < 12):
+                        found.append(candidate)
+    return found
+
+
+class FigurePage:
+    """A geometry-only view; no clipping of crossing source primitives."""
+    def __init__(self, page, lane, headers):
+        self.page, self.lane, self.headers = page, lane, headers
+
+    def __getattr__(self, name):
+        return getattr(self.page, name)
+
+    def accepts(self, box):
+        r = Rect(box)
+        return (self.lane[0] <= r.x0 and r.x1 <= self.lane[1]
+                and not any((r & h).get_area() >= r.get_area() * .8
+                            for h in self.headers if r.get_area() > 0))
+
+    def get_drawings(self):
+        return [d for d in self.page.get_drawings() if self.accepts(d['rect'])]
+
+    def get_image_info(self):
+        return [i for i in self.page.get_image_info() if self.accepts(i['bbox'])]
+
+    def get_text(self, kind='text', **kwargs):
+        result = self.page.get_text(kind, **kwargs)
+        if kind == 'blocks':
+            return [b for b in result if self.accepts(b[:4])]
+        if kind == 'dict':
+            blocks = []
+            for block in result['blocks']:
+                lines = [l for l in block.get('lines', []) if self.accepts(l['bbox'])]
+                if lines:
+                    box = Rect(lines[0]['bbox'])
+                    for line in lines[1:]:
+                        box |= Rect(line['bbox'])
+                    blocks.append({**block, 'lines': lines, 'bbox': list(box)})
+            return {**result, 'blocks': blocks}
+        return result
+
+
+def figure_page(page, caption, captions, blocks):
+    gutter = two_column_gutter(page, blocks)
+    if gutter is None:
+        # Single-column papers can still have two independently captioned plots
+        # on one row. Their caption gap scopes this row, not the whole document.
+        cap = Rect(caption['bbox'])
+        for other in captions:
+            if other is caption or not re.match(r'^\s*(?:Fig(?:ure)?\.?|图)\s*\d', other['text'], re.I):
+                continue
+            peer = Rect(other['bbox'])
+            if abs(cap.y0 - peer.y0) > max(8, min(cap.height, peer.height) * .5):
+                continue
+            left, right = sorted((cap, peer), key=lambda r: r.x0)
+            if (8 <= right.x0 - left.x1 <= page.rect.width * .30
+                    and max(left.width, right.width) <= page.rect.width * .55):
+                # Short captions do not reveal the actual plot widths. Prefer
+                # nearby separate native image/path edges when available.
+                graphics = [Rect(i['bbox']) for i in page.get_image_info()]
+                graphics += [Rect(d['rect']) for d in page.get_drawings()]
+                graphics = [r for r in graphics if r.width >= 20 and r.height >= 15
+                            and 0 <= cap.y0 - r.y1 <= 80]
+                lhs = [r.x1 for r in graphics if r.x0 <= left.x0 + 8 and r.x1 < right.x0]
+                rhs = [r.x0 for r in graphics if r.x1 >= right.x1 - 8 and r.x0 > left.x1]
+                gutter = (max([left.x1, *lhs]), min([right.x0, *rhs]))
+                if gutter[1] - gutter[0] < 8:
+                    gutter = None
+                break
+    headers = running_headers(page, blocks)
+    lane = (0, page.rect.width)
+    if gutter:
+        cap = Rect(caption['bbox'])
+        left, right = gutter
+        middle = (left + right) / 2
+        spanning = cap.x0 < left - 4 and cap.x1 > right + 4
+        # A native graphic crossing the gutter is positive spanning evidence.
+        # Nearby independent captions take precedence over a shared background.
+        for box in ([i['bbox'] for i in page.get_image_info()]
+                    + [d['rect'] for d in page.get_drawings()]):
+            r = Rect(box)
+            gap = max(cap.y0 - r.y1, r.y0 - cap.y1, 0)
+            if (r.x0 < left - 20 and r.x1 > right + 20 and r.height > 25
+                    and r.height < page.rect.height * .8 and gap <= 40
+                    and not any(c is not caption and
+                                max(Rect(c['bbox']).y0-r.y1, r.y0-Rect(c['bbox']).y1, 0) <= gap + 10
+                                for c in captions)):
+                spanning = True
+        if not spanning:
+            if cap.x1 <= right + 4:
+                lane = (0, middle)
+            elif cap.x0 >= left - 4:
+                lane = (middle, page.rect.width)
+    if lane == (0, page.rect.width) and not headers:
+        return page, False
+    return FigurePage(page, lane, headers), lane != (0, page.rect.width)
 
 
 def tiles(images, cap):
@@ -32,9 +192,7 @@ def tiles(images, cap):
 
 def vector_strip(page, caption, others, blocks):
     cap = Rect(caption["bbox"])
-    middle = page.rect.width / 2
-    left = middle if cap.x0 > middle else 0
-    right = middle if cap.x1 < middle else page.rect.width
+    left, right = (page.lane if isinstance(page, FigurePage) else (0, page.rect.width))
     floor = max(
         [cap.y0 - 245, 0]
         + [c.y1 for c in others if c.y1 < cap.y0 and c.x1 > left and c.x0 < right]
@@ -69,14 +227,8 @@ def vector_strip(page, caption, others, blocks):
         or body.width < cap.width * 0.7
     ):
         return None
-    if (
-        abs(
-            body.x0
-            + body.x1
-            - (cap.x0 + cap.x1 if left or right == middle else 2 * middle)
-        )
-        > 32
-    ):
+    if min(abs(body.x0 + body.x1 - cap.x0 - cap.x1),
+           abs(body.x0 + body.x1 - left - right)) > 32:
         return None
     # Repeated vertical dividers below a horizontal rule identify a tabular figure.
     vertical = [r for r in cluster if r.height >= 8 and r.width < 1]
@@ -133,8 +285,11 @@ def vector_strip(page, caption, others, blocks):
 
 
 def recover(page, caption, captions, boxes, blocks):
-    result = clustered(page, caption, captions, boxes, blocks)
-    if result or boxes:
+    # The scoped grid has already removed crossing neighbors. Still recognize
+    # tightly bounded image tiles/vector strips instead of keeping the caption.
+    result = clustered(page, caption, captions,
+                       [] if isinstance(page, FigurePage) else boxes, blocks)
+    if result or boxes and not isinstance(page, FigurePage):
         return result
     return vector_strip(
         page, caption, [Rect(c["bbox"]) for c in captions if c is not caption], blocks

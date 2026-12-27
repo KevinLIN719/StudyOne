@@ -54,6 +54,9 @@ html[data-reader-dark] {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  word-break: keep-all;
   text-decoration: none;
   color: var(--s1-ink);
   font-weight: 700;
@@ -77,6 +80,9 @@ html[data-reader-dark] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  word-break: keep-all;
   padding: 6px 11px;
   text-decoration: none;
   color: var(--s1-muted);
@@ -384,7 +390,34 @@ summary:focus-visible,
 
 @media (max-width: 720px) {
   .s1-shell-bar {
-    padding: 8px 12px;
+    padding: 6px 10px;
+    gap: 6px 8px;
+    font-size: 12.5px;
+  }
+  .s1-shell-left,
+  .s1-shell-nav,
+  .s1-shell-right {
+    gap: 4px 6px;
+  }
+  .s1-brand {
+    font-size: 14.5px;
+    gap: 6px;
+    padding: 2px 4px 2px 0;
+  }
+  .s1-brand-mark {
+    width: 21px;
+    height: 21px;
+    font-size: 11px;
+  }
+  .s1-nav-link {
+    padding: 4px 7px;
+    gap: 4px;
+    font-size: 12.5px;
+  }
+  .s1-shell-right .s1-btn,
+  .s1-shell-right .s1-theme-select {
+    padding: 3px 7px;
+    font-size: 12px;
   }
   .s1-legacy-row,
   .s1-task-row {
@@ -512,21 +545,33 @@ summary:focus-visible,
   font-weight: 600;
 }
 
-/* Reader (#bar) responsive single-row toolbar & adaptive document picker */
+/* Reader (#bar) responsive toolbar: non-wrapping workspace nav & readable document picker */
 body[data-workspace] #bar {
-  gap: 4px 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
   padding: 6px 12px;
 }
 
-body[data-workspace] #bar .brand {
+body[data-workspace] #bar #brand-menu,
+body[data-workspace] #bar .brand,
+body[data-workspace] #bar .s1-reader-nav,
+body[data-workspace] #bar .s1-rnav-link {
+  flex: 0 0 auto;
   white-space: nowrap;
+  word-break: keep-all;
+}
+
+body[data-workspace] #bar .s1-reader-nav {
+  flex-wrap: nowrap;
 }
 
 body[data-workspace] #bar #pick {
-  flex: 1 1 110px;
-  min-width: 82px;
-  width: clamp(96px, 13vw, 200px);
-  max-width: clamp(108px, 16vw, 210px);
+  flex: 1 1 210px;
+  min-width: 190px;
+  width: auto;
+  max-width: min(380px, 46vw);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -537,18 +582,13 @@ body[data-workspace] #bar #book-mode-select {
   max-width: 102px;
 }
 
-@media (min-width: 1251px) {
-  body[data-workspace] #bar {
-    flex-wrap: nowrap;
-  }
-}
-
 body[data-workspace] #bar #bar-meta {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 180px;
+  flex: 1 1 180px;
+  min-width: 120px;
+  max-width: 100%;
   margin-left: auto;
-  flex-wrap: nowrap;
+  align-self: center;
+  justify-content: flex-end;
   align-items: center;
   gap: 6px;
 }
@@ -557,6 +597,12 @@ body[data-workspace] #bar #stats {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+body[data-workspace] #bar #stats.warnstats {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
 }
 
 @media (max-width: 1620px) {
@@ -574,33 +620,35 @@ body[data-workspace] #bar #stats {
     font-size: 12px;
   }
   body[data-workspace] #bar #pick {
-    flex: 1 1 88px;
-    min-width: 72px;
-    width: clamp(82px, 10vw, 150px);
-    max-width: clamp(92px, 12vw, 165px);
-  }
-  body[data-workspace] #bar #bar-meta {
-    max-width: 145px;
+    flex: 1 1 200px;
+    min-width: 185px;
+    max-width: min(360px, 48vw);
   }
 }
 
-@media (max-width: 1380px) and (min-width: 1251px) {
+@media (max-width: 650px) {
+  body[data-workspace] #bar {
+    padding: 6px 8px;
+    gap: 4px 5px;
+  }
+  body[data-workspace] #bar .brand {
+    font-size: 15px;
+  }
+  body[data-workspace] #bar .s1-rnav-link {
+    padding: 2px 5px;
+    font-size: 12px;
+  }
   body[data-workspace] #bar #pick {
-    flex: 1 1 72px;
-    min-width: 64px;
-    width: clamp(72px, 8.5vw, 120px);
-    max-width: clamp(80px, 10vw, 132px);
+    flex: 1 1 176px;
+    min-width: 156px;
+    max-width: 100%;
   }
   body[data-workspace] #bar #bar-meta {
-    display: none;
+    flex: 1 1 100%;
+    justify-content: flex-start;
+    text-align: left;
   }
-}
-
-@media (max-width: 1250px) {
-  body[data-workspace] #bar #pick {
-    flex: 1 1 96px;
-    min-width: 76px;
-    width: clamp(90px, 18vw, 180px);
-    max-width: clamp(100px, 22vw, 195px);
+  body[data-workspace] #bar #stats {
+    text-align: left;
   }
 }

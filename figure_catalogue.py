@@ -26,7 +26,7 @@ import table_banded_text
 import table_mask_grid
 import table_section_matrix
 
-INDEX_VERSION = 19
+INDEX_VERSION = 20
 CAPTION = re.compile(r'^\s*(Fig(?:ure)?\.?|Table|图|表)\s*((?:[A-Z]\.?\s*)?\d+(?:\.\d+)?[a-z]?|[IVX]+)(?=\s|[:：.|、(（]|$)', re.I)
 
 
@@ -356,6 +356,8 @@ def _scan(path, page_no=None):
             graphics = m1_parse._absorb_labels(page, m1_parse._figure_regions_grid(page))
             for caption in captions:
                 rotation = caption['rotation']
+                figure_view, figure_blocks = page, blocks
+                geometry_isolated = False
                 reference_box = reference_tables.get(tuple(caption['bbox']))
                 grid = metrics = prose = measurements = directions = None
                 if not rotation and caption_key(caption['text'])[0]=='table':
@@ -401,10 +403,18 @@ def _scan(path, page_no=None):
                                                  m1_parse._absorb_labels(view, m1_parse._figure_regions_grid(view)))
                         boxes = [list(m1_parse.pymupdf.Rect(box)*(~matrix)) for box in regions]
                 else:
-                    boxes = native_regions(page, caption, captions, graphics, blocks)
+                    figure_graphics = graphics
+                    if caption_key(caption['text'])[0] == 'figure':
+                        figure_view, _ = figure_isolation.figure_page(page, caption, captions, blocks)
+                        geometry_isolated = figure_view is not page
+                        if geometry_isolated:
+                            figure_blocks = _text_blocks(figure_view)
+                            figure_graphics = m1_parse._absorb_labels(
+                                figure_view, m1_parse._figure_regions_grid(figure_view))
+                    boxes = native_regions(figure_view, caption, captions, figure_graphics, figure_blocks)
                 text_grid_proven=bool(grid or metrics or prose or measurements or directions or reference_box)
                 if not rotation and caption_key(caption['text'])[0]=='figure':
-                    isolated = figure_isolation.recover(page, caption, captions, boxes, blocks)
+                    isolated = figure_isolation.recover(figure_view, caption, captions, boxes, figure_blocks)
                     if isolated:
                         boxes=[isolated]
                         text_grid_proven=True
@@ -479,6 +489,7 @@ def _scan(path, page_no=None):
                 result.append({'id': item_id(page.number+1, caption['text'], caption['bbox']),
                                'page': page.number+1, 'caption': caption['text'],
                                'rotation': rotation,
+                               'geometry_isolated': geometry_isolated,
                                'text_grid_proven':text_grid_proven,
                                'segmented_rules':bool(grid and not rotation),
                                'centered_metrics':bool(metrics),
@@ -565,13 +576,16 @@ def catalogue(path, parsed, page_no=None, *, include_panels=True):
                     and r['bounds'][3]<=caption_box[3]+margin
                     and min(r['bounds'][2],caption_box[2])>max(r['bounds'][0],caption_box[0])
                     for r in regions)
-                if not regions or caption_only or entry.get('text_grid_proven'):
+                if (not regions or caption_only or entry.get('text_grid_proven')
+                        or entry.get('geometry_isolated') and entry['native_regions']):
                     regions = entry['native_regions']
             else:
                 regions = entry['native_regions']
             text = para['text'] if para and not entry['segmented_rules'] else entry['caption']
             item = make_item(entry['id'], idx, entry['page'], text, entry['caption_bounds'], regions, 'parsed' if para else 'native')
             item['rotation'] = entry['rotation']
+            if entry.get('geometry_isolated'):
+                item['geometry_isolated'] = True
             if page_no is not None:
                 item['verified_grid'] = entry['text_grid_proven'] or bool(entry.get('matrix_candidate'))
             if entry['segmented_rules']:

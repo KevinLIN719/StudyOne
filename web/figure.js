@@ -341,16 +341,9 @@ function paintFigureRecordTargets(wrap, pno) {
     placeFigureBox(target, record.location_bounds || record.bounds);
     target.onclick = e => {
       if (figureMode) return;
-      e.stopPropagation();
-      if (typeof globalThis.discussFigureRegion === 'function') return globalThis.discussFigureRegion({page:record.page,bounds:record.location_bounds || record.bounds},record.title);
-      const idx = state.paras.findIndex(p => p.kind === 'caption' && recordMatchesParagraph(record,p));
-      if (idx >= 0) select(idx);
-      else {
-        showTab('para');
-        $('#pbody').replaceChildren();
-        const links = document.createElement('div'); links.id = 'figure-links'; $('#pbody').appendChild(links);
-      }
-      renderFigureLinks(idx, record);
+      e?.stopPropagation?.();
+      return openFigureRecord(record.id);
+
     };
     wrap.appendChild(target);
   }

@@ -61,7 +61,7 @@ class DiscussionTest(unittest.TestCase):
                 emit(delta='reply')
                 return {'id': 'q1', 'q': question, 'a': 'reply', 'used': [], 'sources': []}
             handler = Handler()
-            with patch.object(discussion, 'answer', side_effect=answer):
+            with patch.object(discussion, 'answer', side_effect=answer), patch.object(discussion, 'schedule_title'):
                 discussion.handle(handler, {'action': 'send', 'question': 'hello'})
             events = [json.loads(line) for line in handler.wfile.getvalue().splitlines()]
             sid = events[0]['session_id']
@@ -103,12 +103,18 @@ class DiscussionTest(unittest.TestCase):
             discussion.validate_images([{'url':url}] * 3)
         parsed = {'paras': [{'text':'source', 'page':1}]}
         prior = [{'q':'describe', 'a':'blue', 'images':images, 'used':[0]}]
-        with patch.object(discussion.llm, 'vision_config', return_value={'provider':'agy'}) as vision, patch.object(discussion.llm, 'config') as text, patch('subscription.run', return_value='blue') as run:
+        with patch.object(discussion.llm, 'vision_config', return_value={'provider':'agy'}) as vision, patch.object(discussion.llm, 'config', return_value={'provider':'agy'}) as text, patch('subscription.run', return_value='blue') as run:
             record = discussion.answer(parsed, 'why blue', None, prior, lambda **e:None, threading.Event())
-            self.assertEqual(vision.call_count, 1)
-            text.assert_not_called()
-            self.assertEqual(run.call_args.args[1][-1]['content'][1]['image_url']['url'], url)
+            vision.assert_not_called()
+            text.assert_called_once()
+            self.assertIsInstance(run.call_args.args[1][-1]['content'], str)
             self.assertEqual(record['images'], [])
+            self.assertFalse(record['uses_image'])
+            record = discussion.answer(parsed, 'why blue', None, prior, lambda **e:None, threading.Event(), images=images)
+            vision.assert_called_once()
+            self.assertEqual(run.call_args.args[1][-1]['content'][1]['image_url']['url'], url)
+            self.assertEqual(record['images'], images)
+            self.assertTrue(record['uses_image'])
 
 
 if __name__ == '__main__':

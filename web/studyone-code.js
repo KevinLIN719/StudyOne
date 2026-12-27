@@ -219,6 +219,13 @@
       inFlight: false,
       lastTutorError: null,
       draftTimer: null,
+      navigationEpoch: 0,
+      mediaEpoch: 0,
+      draftEdit: 0,
+      draftSave: null,
+      draftFailure: null,
+      activeRun: null,
+      assetEpochs: new Map(),
     };
 
     const $ = id => doc.getElementById(id);
@@ -260,13 +267,18 @@
         renderTrackSelect();
       },
       onPublished: async (tid) => {
+        invalidateTrackAssets(tid);
+        const ctx = navigationContext();
         await loadTracks();
+        if (!isCurrent(ctx)) return;
         await switchTrack(tid);
       },
       onStartLearning: async (tid, lid) => {
+        const ctx = navigationContext();
         if (state.currentTrack !== tid) {
           await loadTracks();
-          await switchTrack(tid);
+          if (!isCurrent(ctx)) return;
+          if (!await switchTrack(tid)) return;
         }
         const node = (state.skillGraph?.nodes || []).find(n => n.lec_id === lid);
         if (node?.id) await openNodeById(node.id);
@@ -277,9 +289,48 @@
       return Boolean(state.currentTrack && state.currentTrack !== 'studyone-code');
     }
 
-    function trackQs(params = {}) {
+    function navigationContext() {
+      return { epoch: state.navigationEpoch, track: state.currentTrack, course: state.currentCourse,
+        sessionId: state.activeSession?.session_id };
+    }
+
+    function isCurrent(ctx) {
+      // Navigation-scoped check: every course/session/track switch bumps navigationEpoch via beginNavigation().
+      // ctx.sessionId is preserved in the snapshot for callers that explicitly assert same-session writes.
+      return ctx.epoch === state.navigationEpoch && ctx.track === state.currentTrack;
+    }
+
+    function clearDraftTimer() {
+      if (state.draftTimer !== null) global.clearTimeout(state.draftTimer);
+      state.draftTimer = null;
+    }
+
+    function beginNavigation() {
+      clearDraftTimer();
+      state.navigationEpoch++;
+      state.mediaEpoch++;
+      state.inFlight = false;
+      state.draftFailure = null;
+      setGeneratingUi(false);
+      const stream = $('s1-stream-preview');
+      if (stream) { stream.hidden = true; stream.innerHTML = ''; }
+      mediaStage?.destroy?.();
+      return navigationContext();
+    }
+
+    function scheduleDraft() {
+      clearDraftTimer();
+      const ctx = navigationContext();
+      if (!ctx.sessionId || state.inFlight) return;
+      state.draftTimer = global.setTimeout(() => {
+        state.draftTimer = null;
+        if (isCurrent(ctx) && state.activeSession?.session_id === ctx.sessionId) void saveDraftToServer();
+      }, 1500);
+    }
+
+    function trackQs(params = {}, track = state.currentTrack) {
       const qs = new URLSearchParams();
-      if (isCourseTrack()) qs.set('track', state.currentTrack);
+      if (track && track !== 'studyone-code') qs.set('track', track);
       for (const [k, v] of Object.entries(params)) {
         if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
       }
@@ -553,6 +604,7 @@
 
     async function openCourseSource(filename, rel = '') {
       if (!isCourseTrack() || !filename) return;
+      const ctx = navigationContext();
       const tabSource = $('s1-right-tab-source');
       const panel = $('s1-source-viewer-panel');
       if (!panel) return;
@@ -565,7 +617,8 @@
       try {
         const qs = new URLSearchParams({ name: filename });
         if (rel) qs.set('rel', rel);
-        const data = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(state.currentTrack)}/course-source?${qs.toString()}`);
+        const data = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(ctx.track)}/course-source?${qs.toString()}`);
+        if (!isCurrent(ctx)) return;
         if (!data?.found) {
           panel.innerHTML = `
             <div class="s1-course-src-head">
@@ -594,11 +647,13 @@
           void openCourseSource(filename, e.target.value);
         });
       } catch (err) {
+        if (!isCurrent(ctx)) return;
         panel.innerHTML = `<div class="s1-course-src-head"><strong>${escapeHtml(filename)}</strong></div><p class="s1-status-bad" style="margin:8px 0">读取失败：${escapeHtml(err.message || err)}</p>`;
       }
     }
 
     function setLayoutMode(mode) {
+      state.mediaEpoch++;
       const next = mode === 'video' && isCourseTrack() ? 'video' : 'code';
       state.layoutMode = next;
       const root = $('s1-code-root');
@@ -633,17 +688,27 @@
       }
     }
 
-    async function openIngestModal() {
+    async function openIngestModal(lectureId = '') {
       if (!ingestModal) return;
+      const ctx = navigationContext();
       await loadTracks();
-      await ingestModal.open({ tracks: state.tracks, trackId: state.currentTrack });
+      if (!isCurrent(ctx)) return;
+      await ingestModal.open({ tracks: state.tracks, trackId: ctx.track, lectureId });
+    }
+
+    function invalidateTrackAssets(tid) {
+      state.assetEpochs.set(tid, (state.assetEpochs.get(tid) || 0) + 1);
+      state.trackAssets.delete(tid);
+      state.mediaEpoch++;
     }
 
     async function loadTrackAssetsMeta(tid) {
       if (!tid || tid === 'studyone-code') return [];
+      const epoch = state.assetEpochs.get(tid) || 0;
       try {
         const res = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(tid)}/assets`);
         const list = Array.isArray(res?.assets) ? res.assets : [];
+        if (epoch !== (state.assetEpochs.get(tid) || 0)) return [];
         state.trackAssets.set(tid, list);
         return list;
       } catch {
@@ -666,6 +731,8 @@
     }
 
     async function syncMediaStage() {
+      const mediaEpoch = ++state.mediaEpoch;
+      const ctx = navigationContext();
       const container = $('s1-media-stage');
       if (!container || !mediaStage) return;
       if (!isCourseTrack() || state.layoutMode !== 'video') {
@@ -680,17 +747,18 @@
       }
       const lecId = session.lec_id || (state.skillGraph?.nodes || []).find(n => n.course_id === state.currentCourse)?.lec_id || '';
       const pubVer = session.published_version || (state.skillGraph?.nodes || []).find(n => n.course_id === state.currentCourse)?.published_version || '';
+      const cached = state.trackAssets.get(ctx.track);
+      const needsAssets = !cached || (course.video_asset_id && !cached.some(a => a.asset_id === course.video_asset_id));
       const [fw, assets] = await Promise.all([
-        loadLectureFramework(state.currentTrack, lecId, pubVer),
-        state.trackAssets.has(state.currentTrack)
-          ? Promise.resolve(state.trackAssets.get(state.currentTrack))
-          : loadTrackAssetsMeta(state.currentTrack),
+        loadLectureFramework(ctx.track, lecId, pubVer),
+        needsAssets ? loadTrackAssetsMeta(ctx.track) : Promise.resolve(cached),
       ]);
+      if (!isCurrent(ctx) || mediaEpoch !== state.mediaEpoch || state.activeSession !== session || state.layoutMode !== 'video') return;
       const videoAsset = course.video_asset_id
         ? (assets || []).find(a => a.asset_id === course.video_asset_id) || null
         : null;
       mediaStage.render(container, {
-        trackId: state.currentTrack,
+        trackId: ctx.track,
         course,
         session,
         framework: fw,
@@ -800,6 +868,7 @@
     }
 
     async function revealAnswer(exerciseId) {
+      const ctx = navigationContext();
       const session = state.activeSession;
       if (!session || !isCourseTrack() || !exerciseId) return null;
       try {
@@ -808,16 +877,19 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ exercise_id: exerciseId, revision: session.revision }),
         });
+        if (!isCurrent(ctx)) return null;
         if (res?.session) replaceSession(res.session);
         setStatus('s1-chat-stat', '已展开参考解析（本步已记为使用帮助）。', 's1-muted');
         return res;
       } catch (err) {
+        if (!isCurrent(ctx)) return null;
         setStatus('s1-chat-stat', '展开解析失败：' + (err.message || err), 's1-status-bad');
         return null;
       }
     }
 
     async function jumpToStepIndex(nextIdx, autoPlay = false) {
+      const ctx = navigationContext();
       const session = state.activeSession;
       if (!session || !Array.isArray(session.steps) || nextIdx < 0 || nextIdx >= session.steps.length) return null;
       if (nextIdx === Number(session.current_step_index || 0)) {
@@ -837,6 +909,7 @@
             ...(isCourseTrack() ? { track_id: state.currentTrack } : {}),
           }),
         });
+        if (!isCurrent(ctx)) return null;
         state.activeExerciseId = null;
         setStatus('s1-chat-stat', '');
         replaceSession(updated);
@@ -845,6 +918,7 @@
         }
         return updated;
       } catch (err) {
+        if (!isCurrent(ctx)) return null;
         setStatus('s1-chat-stat', '切换步骤失败：' + (err.message || err), 's1-status-bad');
         return null;
       }
@@ -853,13 +927,18 @@
     async function switchTrack(trackId, preferredCourseId = null, preferredSessionId = null) {
       const next = String(trackId || 'studyone-code').trim() || 'studyone-code';
       state.currentTrack = next;
+      const ctx = beginNavigation();
       state.activeExerciseId = null;
       state.highlightedRef = '';
       state.activeSession = null;
       state.sessions = [];
+      state.courses = {};
+      state.skillGraph = null;
+      state.currentCourse = '';
       setStatus('s1-chat-stat', '');
       renderTrackSelect();
-      await refreshCoursesMeta();
+      await refreshCoursesMeta(ctx);
+      if (!isCurrent(ctx)) return null;
       populateCourseSelect();
       renderCourseRoadmap();
       renderSkillSidebar();
@@ -872,7 +951,7 @@
       if (targetCourse) {
         const sel = $('s1-course-select');
         if (sel) sel.value = targetCourse;
-        await loadCourseSessions(targetCourse, preferredSessionId);
+        return loadCourseSessions(targetCourse, preferredSessionId);
       } else {
         state.currentCourse = '';
         renderCourseHeader();
@@ -882,10 +961,12 @@
     }
 
     async function openNodeById(nodeId) {
+      const ctx = navigationContext();
       const node = (state.skillGraph?.nodes || []).find(n => n.id === nodeId);
       const cid = node?.course_id || (nodeId === 'D1' ? 'D1/main' : `node/${nodeId}`);
       if (!state.courses[cid]) {
         await refreshCoursesMeta();
+        if (!isCurrent(ctx)) return;
         populateCourseSelect();
       }
       if (!state.courses[cid]) {
@@ -1027,6 +1108,150 @@
 
       renderOutlineAndStepper();
       renderSkillSidebar();
+      renderSupplementVideoTrigger();
+    }
+
+    let ytSupPlayer = null;
+    const ytSupCache = new Map();
+    let ytSupOpen = false;
+    let ytSupEditing = false;
+
+    function destroySupplementPlayer() {
+      if (ytSupPlayer) {
+        try { ytSupPlayer.destroy?.(); } catch { /* ignore */ }
+        ytSupPlayer = null;
+      }
+    }
+
+    function renderSupplementStage() {
+      const stage = $('s1-yt-supplement-stage');
+      if (!stage) return;
+      const cid = state.currentCourse || '';
+      if (isCourseTrack() || !cid || !ytSupOpen) {
+        destroySupplementPlayer();
+        stage.hidden = true;
+        stage.innerHTML = '';
+        return;
+      }
+      const rec = ytSupCache.get(cid) || null;
+      stage.hidden = false;
+      if (!rec || ytSupEditing) {
+        destroySupplementPlayer();
+        stage.innerHTML = `
+          <div class="s1-yt-sup-bar">
+            <strong>拓展视频（YouTube）</strong>
+            <button type="button" class="s1-btn s1-btn-sm" data-yt-sup-close>收起</button>
+          </div>
+          <div class="s1-yt-sup-form">
+            <input type="url" data-yt-sup-input placeholder="粘贴 YouTube 视频链接…" value="${escapeHtml(rec?.canonical_url || '')}">
+            <button type="button" class="s1-btn s1-btn-primary s1-btn-sm" data-yt-sup-save>保存并观看</button>
+            ${rec ? '<button type="button" class="s1-btn s1-btn-sm" data-yt-sup-remove>移除链接</button>' : ''}
+          </div>
+          <p class="s1-muted s1-inline-status" data-yt-sup-stat role="status"></p>
+        `;
+        stage.querySelector('[data-yt-sup-close]')?.addEventListener('click', () => {
+          ytSupOpen = false;
+          ytSupEditing = false;
+          renderSupplementStage();
+          renderSupplementVideoTrigger();
+        });
+        stage.querySelector('[data-yt-sup-save]')?.addEventListener('click', async () => {
+          const url = String(stage.querySelector('[data-yt-sup-input]')?.value || '').trim();
+          const stat = stage.querySelector('[data-yt-sup-stat]');
+          if (!url) {
+            if (stat) stat.textContent = '请输入有效的 YouTube 链接';
+            return;
+          }
+          try {
+            const data = await apiJson('/api/workspaces/code/youtube/supplement', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ course_id: cid, url }),
+            });
+            ytSupCache.set(cid, data.supplement || null);
+            ytSupEditing = false;
+            renderSupplementStage();
+            renderSupplementVideoTrigger();
+          } catch (err) {
+            if (stat) stat.textContent = err.message || '保存失败';
+          }
+        });
+        stage.querySelector('[data-yt-sup-remove]')?.addEventListener('click', async () => {
+          try {
+            await apiJson('/api/workspaces/code/youtube/supplement', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ course_id: cid, remove: true }),
+            });
+            ytSupCache.set(cid, null);
+            ytSupOpen = false;
+            ytSupEditing = false;
+            renderSupplementStage();
+            renderSupplementVideoTrigger();
+          } catch { /* ignore */ }
+        });
+        return;
+      }
+      stage.innerHTML = `
+        <div class="s1-yt-sup-bar">
+          <strong>${escapeHtml(rec.title || '拓展视频')}</strong>
+          <span>
+            <button type="button" class="s1-btn s1-btn-sm" data-yt-sup-edit>更换链接</button>
+            <button type="button" class="s1-btn s1-btn-sm" data-yt-sup-close>收起视频</button>
+          </span>
+        </div>
+        <div data-yt-sup-player></div>
+      `;
+      stage.querySelector('[data-yt-sup-edit]')?.addEventListener('click', () => {
+        ytSupEditing = true;
+        renderSupplementStage();
+      });
+      stage.querySelector('[data-yt-sup-close]')?.addEventListener('click', () => {
+        ytSupOpen = false;
+        renderSupplementStage();
+        renderSupplementVideoTrigger();
+      });
+      const host = stage.querySelector('[data-yt-sup-player]');
+      if (host && global.StudyOnePlayer?.createYouTubePlayer) {
+        destroySupplementPlayer();
+        ytSupPlayer = global.StudyOnePlayer.createYouTubePlayer({});
+        ytSupPlayer.mount(host, rec);
+      }
+    }
+
+    function renderSupplementVideoTrigger() {
+      const btn = $('s1-yt-supplement-link');
+      if (!btn) return;
+      const cid = state.currentCourse || '';
+      if (isCourseTrack() || !cid) {
+        btn.hidden = true;
+        ytSupOpen = false;
+        renderSupplementStage();
+        return;
+      }
+      btn.hidden = false;
+      const rec = ytSupCache.get(cid);
+      btn.textContent = ytSupOpen ? '收起拓展视频' : (rec ? '观看拓展视频' : '拓展视频');
+      if (!ytSupCache.has(cid)) {
+        ytSupCache.set(cid, null);
+        void apiJson(`/api/workspaces/code/youtube/supplement?course=${encodeURIComponent(cid)}`)
+          .then(data => {
+            ytSupCache.set(cid, data?.supplement || null);
+            if (state.currentCourse === cid && $('s1-yt-supplement-link')) {
+              $('s1-yt-supplement-link').textContent = ytSupOpen ? '收起拓展视频' : (data?.supplement ? '观看拓展视频' : '拓展视频');
+            }
+          })
+          .catch(() => {});
+      }
+      if (!btn.dataset.ytSupBound) {
+        btn.dataset.ytSupBound = '1';
+        btn.addEventListener('click', () => {
+          ytSupOpen = !ytSupOpen;
+          ytSupEditing = false;
+          renderSupplementStage();
+          renderSupplementVideoTrigger();
+        });
+      }
     }
 
     function getTurnSourceRefs() {
@@ -1163,18 +1388,21 @@
     }
 
     async function loadSource(ref) {
+      const ctx = navigationContext();
       const key = `${state.currentCourse}|${ref}`;
       const prior = state.sourceCache.get(key);
       const qs = new URLSearchParams({ course: state.currentCourse, ref });
       if (prior?.content_sha) qs.set('content_sha', prior.content_sha);
       try {
         const excerpt = await apiJson('/api/workspaces/code/source?' + qs.toString());
+        if (!isCurrent(ctx)) return null;
         state.sourceCache.set(key, excerpt);
         state.highlightedRef = ref;
         setStatus('s1-source-status', '');
         renderSourceRefs();
         return excerpt;
       } catch (err) {
+        if (!isCurrent(ctx)) return null;
         setStatus('s1-source-status', '读取源码失败：' + (err.message || err), 's1-status-bad');
         return null;
       }
@@ -1358,7 +1586,8 @@
       }
     }
 
-    function selectSession(session) {
+    async function selectSession(session, markAccess = true) {
+      const ctx = beginNavigation();
       state.activeSession = session;
       state.selectedHelp = null;
       state.highlightedRef = '';
@@ -1382,38 +1611,57 @@
         ensureCurrentTurnSourceLoaded();
         updateLegacyBrowserBanner();
       }
+      if (markAccess) {
+        try {
+          const latest = await apiJson(`/api/workspaces/code/sessions/${encodeURIComponent(session.session_id)}${trackQs({}, ctx.track)}`);
+          if (!isCurrent(ctx)) return null;
+          // The access read does not change revisions. Do not roll back a save
+          // which completed while this request was in flight.
+          if (latest.session_id === session.session_id && Number(latest.revision) > Number(state.activeSession?.revision)) {
+            replaceSession(latest);
+          }
+        } catch { /* Session lists still work with older servers; access recording is best effort. */ }
+      }
+      return isCurrent(ctx) ? state.activeSession : null;
     }
 
     async function loadCourseSessions(courseId, preferredSessionId = null) {
+      const ctx = beginNavigation();
       state.currentCourse = courseId;
+      state.activeSession = null;
+      state.sessions = [];
       state.highlightedRef = '';
       setStatus('s1-code-status', '');
       const queryStr = isCourseTrack()
         ? trackQs({ course: courseId })
         : ('?course=' + encodeURIComponent(courseId));
       const data = await apiJson('/api/workspaces/code/sessions' + queryStr);
+      if (!isCurrent(ctx)) return null;
       state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+      let createdSession = false;
       if (!state.sessions.length) {
-        const created = await apiJson('/api/workspaces/code/sessions' + trackQs(), {
+        const created = await apiJson('/api/workspaces/code/sessions' + trackQs({}, ctx.track), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             course_id: courseId,
             topic_id: 'main',
-            ...(isCourseTrack() ? { track_id: state.currentTrack } : {}),
+            ...(ctx.track !== 'studyone-code' ? { track_id: ctx.track } : {}),
           }),
         });
+        if (!isCurrent(ctx)) return null;
         state.sessions = [created];
+        createdSession = true;
       }
       const target = (preferredSessionId && state.sessions.find(s => s.session_id === preferredSessionId))
         || state.sessions[0];
-      selectSession(target);
-      return target;
+      return selectSession(target, !createdSession);
     }
 
     async function createTopic(topicName) {
       const clean = String(topicName || '').trim();
       if (!clean) throw new Error('请输入专题名称（字母、数字、下划线或短横线）');
+      const ctx = beginNavigation();
       const created = await apiJson('/api/workspaces/code/sessions' + trackQs(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1423,12 +1671,14 @@
           ...(isCourseTrack() ? { track_id: state.currentTrack } : {}),
         }),
       });
+      if (!isCurrent(ctx)) return null;
       state.sessions = [created, ...state.sessions];
-      selectSession(created);
+      await selectSession(created, false);
       return created;
     }
 
     async function confirmOutline() {
+      const ctx = navigationContext();
       const session = state.activeSession;
       if (!session) return null;
       try {
@@ -1437,36 +1687,50 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ revision: session.revision }),
         });
+        if (!isCurrent(ctx)) return null;
         replaceSession(updated);
         setStatus('s1-chat-stat', '教学提纲已确认，现在可以点击开讲或直接作答。', 's1-status-ok');
         return updated;
       } catch (err) {
+        if (!isCurrent(ctx)) return null;
         setStatus('s1-chat-stat', '确认提纲失败：' + (err.message || err), 's1-status-bad');
         return null;
       }
     }
 
     async function startLesson(mode = 'checkpoint') {
-      const session = state.activeSession;
+      let session = state.activeSession;
       if (!session || state.inFlight) return null;
+      const run = { ...navigationContext(), taskId: null };
+      const draftAtStart = $('s1-answer')?.value;
+      const editAtStart = state.draftEdit;
+      state.activeRun = run;
+      clearDraftTimer();
       state.inFlight = true;
       state.lastTutorError = null;
       setGeneratingUi(true);
       renderTurnsAndHelp();
       setStatus('s1-chat-stat', mode === 'checkpoint' ? '正在载入上次进度…' : '正在准备本步讲解…');
       try {
-        const submitted = await apiJson(`/api/workspaces/code/sessions/${encodeURIComponent(session.session_id)}/start${trackQs()}`, {
+        await waitForDraft(run);
+        if (!isCurrent(run)) return null;
+        session = state.activeSession;
+        const submitted = await apiJson(`/api/workspaces/code/sessions/${encodeURIComponent(session.session_id)}/start${trackQs({}, run.track)}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             mode,
             revision: session.revision,
             config_revision: state.configRevision,
-            ...(isCourseTrack() ? { track_id: state.currentTrack } : {}),
+            ...(run.track !== 'studyone-code' ? { track_id: run.track } : {}),
           }),
         });
-        state.activeTaskId = submitted.task_id;
-        const detail = await pollTask(submitted.task_id);
+        run.taskId = submitted.task_id;
+        if (state.activeRun === run) state.activeTaskId = run.taskId;
+        if (run.cancelRequested) await cancelRun(run);
+        if (!isCurrent(run)) return null;
+        const detail = await pollTask(submitted.task_id, null, run);
+        if (!isCurrent(run)) return null;
         if (detail.status === 'cancelled') {
           setStatus('s1-chat-stat', '已停止生成。', 's1-muted');
           return detail;
@@ -1480,44 +1744,71 @@
         setStatus('s1-chat-stat', submitted.reused ? '已同步进行中的讲解。' : '', 's1-status-ok');
         return detail;
       } catch (err) {
+        if (!isCurrent(run)) return null;
         state.lastTutorError = { kind: 'start', mode, errorText: '讲解中断：' + (err.message || err) };
         setStatus('s1-chat-stat', '', 's1-muted');
         renderTurnsAndHelp();
         return null;
       } finally {
-        state.inFlight = false;
-        state.activeTaskId = null;
-        setGeneratingUi(false);
-        renderCourseHeader();
-        renderTurnsAndHelp();
+        if (isCurrent(run) && state.activeRun === run) {
+          state.inFlight = false;
+          state.activeTaskId = null;
+          state.activeRun = null;
+          setGeneratingUi(false);
+          renderCourseHeader();
+          renderTurnsAndHelp();
+          if (!state.draftFailure && ($('s1-answer')?.value || state.draftEdit !== editAtStart || $('s1-answer')?.value !== draftAtStart)) scheduleDraft();
+        }
       }
     }
 
-    async function saveDraftToServer() {
+    async function waitForDraft(ctx) {
+      if (state.draftSave && isCurrent(state.draftSave.ctx)) await state.draftSave.promise;
+      if (!isCurrent(ctx)) return;
+      if (state.draftFailure && isCurrent(state.draftFailure.ctx)) throw state.draftFailure.error;
+    }
+
+    function saveDraftToServer() {
       const session = state.activeSession;
       const input = $('s1-answer');
-      if (!session || !input) return null;
-      try {
-        const updated = await apiJson('/api/workspaces/code/sessions' + trackQs(), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            session_id: session.session_id,
-            revision: session.revision,
-            draft: input.value,
-            ...(isCourseTrack() ? { track_id: state.currentTrack } : {}),
-          }),
-        });
-        replaceSession(updated);
-        setStatus('s1-chat-stat', '草稿已持久化保存。');
-        return updated;
-      } catch (err) {
-        if (err.status === 409) {
-          setStatus('s1-chat-stat', '会话在其他标签页有更新，正在重新同步…', 's1-status-bad');
-          await loadCourseSessions(state.currentCourse, session.session_id);
+      if (!session || !input || state.inFlight) return Promise.resolve(null);
+      const ctx = navigationContext();
+      const text = input.value;
+      storageSet(draftStorageKey(session.session_id), text);
+      const previous = state.draftSave && isCurrent(state.draftSave.ctx) ? state.draftSave.promise : null;
+      const saving = { ctx, promise: null };
+      saving.promise = (async () => {
+        if (previous) await previous;
+        if (!isCurrent(ctx) || state.inFlight) return null;
+        // Read the revision only after earlier saves have settled.
+        const revision = state.activeSession.revision;
+        try {
+          const updated = await apiJson('/api/workspaces/code/sessions' + trackQs({}, ctx.track), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              session_id: session.session_id,
+              revision,
+              draft: text,
+              ...(ctx.track !== 'studyone-code' ? { track_id: ctx.track } : {}),
+            }),
+          });
+          if (!isCurrent(ctx)) return updated;
+          state.draftFailure = null;
+          replaceSession(updated);
+          setStatus('s1-chat-stat', '草稿已持久化保存。');
+          return updated;
+        } catch (err) {
+          if (!isCurrent(ctx)) return null;
+          state.draftFailure = { ctx, error: err };
+          setStatus('s1-chat-stat', err.status === 409
+            ? '会话在其他标签页有更新，草稿已保留；请重新打开会话后再提交。'
+            : '草稿保存失败：' + (err.message || err), 's1-status-bad');
+          return null;
         }
-        return null;
-      }
+      })();
+      state.draftSave = saving;
+      return saving.promise;
     }
 
     function replaceSession(updated) {
@@ -1549,6 +1840,7 @@
     }
 
     async function importBrowserHistory() {
+      const ctx = navigationContext();
       const session = state.activeSession;
       const hist = legacyBrowserHistory(state.currentCourse);
       if (!session || !hist) return null;
@@ -1557,16 +1849,18 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ history: hist }),
       });
+      if (!isCurrent(ctx)) return null;
       replaceSession(updated);
       setStatus('s1-code-status', '已复制旧浏览器练习历史到当前持久化会话（原浏览器数据未改动）。', 's1-status-ok');
       return updated;
     }
 
-    async function pollTask(taskId, onDelta) {
+    async function pollTask(taskId, onDelta, ctx = navigationContext()) {
       let cursor = 0;
-      const trackSuffix = isCourseTrack() ? `&track=${encodeURIComponent(state.currentTrack)}` : '';
-      while (true) {
+      const trackSuffix = ctx.track !== 'studyone-code' ? `&track=${encodeURIComponent(ctx.track)}` : '';
+      while (isCurrent(ctx)) {
         const detail = await apiJson(`/api/tasks/${encodeURIComponent(taskId)}?workspace=code&cursor=${cursor}${trackSuffix}`);
+        if (!isCurrent(ctx)) return { status: 'stale' };
         if (Array.isArray(detail.deltas) && detail.deltas.length) {
           cursor = detail.cursor ?? (cursor + detail.deltas.length);
           if (typeof onDelta === 'function') onDelta(detail.deltas.join(''));
@@ -1576,13 +1870,21 @@
         }
         await new Promise(resolve => global.setTimeout(resolve, 180));
       }
+      return { status: 'stale' };
     }
 
     async function submitAnswer(messageOverride) {
-      const session = state.activeSession;
+      let session = state.activeSession;
       const input = $('s1-answer');
       const text = String(messageOverride ?? input?.value ?? '').trim();
       if (!session || !text || state.inFlight) return null;
+      const run = { ...navigationContext(), taskId: null };
+      const submittedInput = input?.value;
+      const submittedEdit = state.draftEdit;
+      const selectedHelp = state.selectedHelp;
+      const exerciseId = state.activeExerciseId;
+      state.activeRun = run;
+      clearDraftTimer();
       state.inFlight = true;
       state.lastTutorError = null;
       setGeneratingUi(true);
@@ -1592,26 +1894,33 @@
       if (streamEl) { streamEl.hidden = false; streamEl.textContent = ''; }
       let streamed = '';
       try {
+        await waitForDraft(run);
+        if (!isCurrent(run)) return null;
+        session = state.activeSession;
         const payload = {
           message: text,
-          help_choice: state.selectedHelp,
+          help_choice: selectedHelp,
           revision: session.revision,
           config_revision: state.configRevision,
         };
-        if (isCourseTrack()) {
-          payload.track_id = state.currentTrack;
-          if (state.activeExerciseId) payload.exercise_id = state.activeExerciseId;
+        if (run.track !== 'studyone-code') {
+          payload.track_id = run.track;
+          if (exerciseId) payload.exercise_id = exerciseId;
         }
-        const submitted = await apiJson(`/api/workspaces/code/sessions/${encodeURIComponent(session.session_id)}/chat${trackQs()}`, {
+        const submitted = await apiJson(`/api/workspaces/code/sessions/${encodeURIComponent(session.session_id)}/chat${trackQs({}, run.track)}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        state.activeTaskId = submitted.task_id;
+        run.taskId = submitted.task_id;
+        if (state.activeRun === run) state.activeTaskId = run.taskId;
+        if (run.cancelRequested) await cancelRun(run);
+        if (!isCurrent(run)) return null;
         const detail = await pollTask(submitted.task_id, chunk => {
           streamed += chunk;
           if (streamEl) streamEl.innerHTML = renderTutorMarkdown(streamed);
-        });
+        }, run);
+        if (!isCurrent(run)) return null;
         if (detail.status === 'cancelled') {
           setStatus('s1-chat-stat', '已停止生成。', 's1-muted');
           return detail;
@@ -1629,10 +1938,12 @@
         if (updatedSession) {
           const prevStepIdx = Number(session.current_step_index || 0);
           const prevDoneCount = (session.completed_steps || []).length;
-          storageSet(draftStorageKey(updatedSession.session_id), '');
           state.selectedHelp = null;
-          if (input) input.value = '';
+          const unchanged = state.draftEdit === submittedEdit && input?.value === submittedInput;
+          if (input && unchanged && (messageOverride == null || text === String(submittedInput || '').trim())) input.value = '';
+          storageSet(draftStorageKey(updatedSession.session_id), input?.value || '');
           await replaceSessionAndSync(updatedSession);
+          if (!isCurrent(run)) return null;
           const nextSteps = Array.isArray(updatedSession.steps) ? updatedSession.steps : [];
           const nextDoneCount = (updatedSession.completed_steps || []).length;
           const lastTurn = (updatedSession.turns || []).at(-1);
@@ -1646,6 +1957,7 @@
               totalCount: nextSteps.length,
               hasNext,
               onNext: () => {
+                if (!isCurrent(run)) return;
                 if (storageGet('studyone:code:rightPane') !== 'tutor') {
                   setRightPane('slides', false);
                 }
@@ -1656,6 +1968,7 @@
           // Refresh skill graph to reflect server-calculated mastery updates
           try {
             const refreshed = await refreshCoursesMeta();
+            if (!isCurrent(run)) return null;
             if (refreshed?.skill_graph) {
               renderSkillSidebar();
               skillModal?.updateGraph(refreshed.skill_graph);
@@ -1665,8 +1978,10 @@
         setStatus('s1-chat-stat', '导师已回复并持久化进度。', 's1-status-ok');
         return detail;
       } catch (err) {
+        if (!isCurrent(run)) return null;
         if (err.status === 409) {
           await refreshCoursesMeta();
+          if (!isCurrent(run)) return null;
           state.lastTutorError = { kind: 'chat', messageOverride, errorText: '讲解中断：会话或模型配置已更新，已同步最新版本' };
         } else {
           state.lastTutorError = { kind: 'chat', messageOverride, errorText: '讲解中断：' + (err.message || err) };
@@ -1675,28 +1990,37 @@
         renderTurnsAndHelp();
         return null;
       } finally {
-        state.inFlight = false;
-        state.activeTaskId = null;
-        setGeneratingUi(false);
-        if (streamEl) streamEl.hidden = true;
-        renderCourseHeader();
-        renderTurnsAndHelp();
+        if (isCurrent(run) && state.activeRun === run) {
+          state.inFlight = false;
+          state.activeTaskId = null;
+          state.activeRun = null;
+          setGeneratingUi(false);
+          if (streamEl) streamEl.hidden = true;
+          renderCourseHeader();
+          renderTurnsAndHelp();
+          if (input?.value && !state.draftFailure) scheduleDraft();
+        }
       }
     }
 
-    async function cancelActiveTask() {
-      if (!state.activeTaskId) return;
+    async function cancelRun(run) {
+      if (!run.taskId) { run.cancelRequested = true; return; }
       try {
-        const trackSuffix = isCourseTrack() ? `&track=${encodeURIComponent(state.currentTrack)}` : '';
-        await apiJson(`/api/tasks/${encodeURIComponent(state.activeTaskId)}/cancel?workspace=code${trackSuffix}`, {
+        const trackSuffix = run.track !== 'studyone-code' ? `&track=${encodeURIComponent(run.track)}` : '';
+        await apiJson(`/api/tasks/${encodeURIComponent(run.taskId)}/cancel?workspace=code${trackSuffix}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: '{}',
         });
-        setStatus('s1-chat-stat', '已发送取消指令…');
+        if (isCurrent(run)) setStatus('s1-chat-stat', '已发送取消指令…');
       } catch (err) {
-        setStatus('s1-chat-stat', '取消失败：' + (err.message || err), 's1-status-bad');
+        if (isCurrent(run)) setStatus('s1-chat-stat', '取消失败：' + (err.message || err), 's1-status-bad');
       }
+    }
+
+    async function cancelActiveTask() {
+      const run = state.activeRun;
+      if (run) await cancelRun(run);
     }
 
     function collectCourseHotwords() {
@@ -1713,8 +2037,9 @@
       return Array.from(words).slice(0, 20);
     }
 
-    async function refreshCoursesMeta() {
-      const catalog = await apiJson('/api/workspaces/code/courses' + trackQs());
+    async function refreshCoursesMeta(ctx = navigationContext()) {
+      const catalog = await apiJson('/api/workspaces/code/courses' + trackQs({}, ctx.track));
+      if (!isCurrent(ctx)) return null;
       state.courses = catalog.courses || {};
       state.learning = catalog.learning || {};
       state.skillGraph = catalog.skill_graph || state.skillGraph;
@@ -1757,12 +2082,24 @@
       $('s1-right-tab-tutor')?.addEventListener('click', () => setRightPane('tutor', true));
       $('s1-right-tab-source')?.addEventListener('click', () => setRightPane('source', false));
       $('s1-right-tabs')?.addEventListener('keydown', e => {
-        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-          e.preventDefault();
-          const next = state.rightPane === 'slides' ? 'tutor' : 'slides';
-          setRightPane(next, true);
-          $(next === 'slides' ? 's1-right-tab-slides' : 's1-right-tab-tutor')?.focus?.();
-        }
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        // Only cycle through tabs that are currently visible so the Source tab is
+        // reachable once a course file has been opened.
+        const order = [
+          ['slides', 's1-right-tab-slides'],
+          ['tutor', 's1-right-tab-tutor'],
+          ['source', 's1-right-tab-source'],
+        ].filter(([, id]) => {
+          const el = $(id);
+          return el && !el.hidden;
+        });
+        if (!order.length) return;
+        e.preventDefault();
+        const currentIndex = Math.max(0, order.findIndex(([pane]) => pane === state.rightPane));
+        const delta = e.key === 'ArrowRight' ? 1 : -1;
+        const [nextPane, nextId] = order[(currentIndex + delta + order.length) % order.length];
+        setRightPane(nextPane, nextPane !== 'source');
+        $(nextId)?.focus?.();
       });
       setSidebarCollapsed(storageGet('studyone:code:sidebarCollapsed') === '1');
       const closeHeaderMenu = () => {
@@ -1845,11 +2182,9 @@
 
       $('s1-answer')?.addEventListener('input', e => {
         if (!state.activeSession) return;
+        state.draftEdit++;
         storageSet(draftStorageKey(state.activeSession.session_id), e.target.value);
-        if (state.draftTimer) global.clearTimeout(state.draftTimer);
-        if (typeof global.setTimeout === 'function') {
-          state.draftTimer = global.setTimeout(() => void saveDraftToServer(), 1500);
-        }
+        scheduleDraft();
       });
 
       $('s1-chat-form')?.addEventListener('submit', e => {
@@ -1879,14 +2214,18 @@
           getHotwords: collectCourseHotwords,
           onDraftInserted: () => {
             if (!state.activeSession) return;
+            state.draftEdit++;
             storageSet(draftStorageKey(state.activeSession.session_id), answerEl.value);
+            scheduleDraft();
           },
         });
       }
 
+      const lectureId = params.get('lecture') || '';
+      const lectureNode = (state.skillGraph?.nodes || []).find(n => n.lec_id === lectureId);
       const initialCourse = params.get('course') && state.courses[params.get('course')]
         ? params.get('course')
-        : (state.courses['D1/main'] ? 'D1/main' : ids[0]);
+        : (lectureNode?.course_id || (state.courses['D1/main'] ? 'D1/main' : ids[0]));
       syncEmptyCourseState();
       if (initialCourse) {
         if (courseSelect) courseSelect.value = initialCourse;
@@ -1896,6 +2235,7 @@
           ? ''
           : '未在 docs/tutor/modules/ 发现课程模块。', isCourseTrack() ? 's1-muted' : 's1-status-bad');
       }
+      if (lectureId) await openIngestModal(lectureId);
       return catalog;
     }
 

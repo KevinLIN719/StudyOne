@@ -71,6 +71,10 @@
         patch.authorized_course_roots = nextRoots;
       }
     }
+    if (typeof currentValues.discussion_retitle === 'boolean' &&
+        currentValues.discussion_retitle !== (baselineValues.discussion_retitle === true)) {
+      patch.discussion_retitle = currentValues.discussion_retitle;
+    }
     return patch;
   }
 
@@ -408,6 +412,9 @@
           </section>
 
           <section class="s1-set-pane" data-pane="extras">
+            <label class="s1-set-check">
+              <input id="s1-discussion-retitle" type="checkbox"> 每 4 轮重新总结讨论主题
+            </label>
             <p class="s1-set-hint">知乎拓展阅读密钥（可选）。保存到本机后，仅在文献工作区显式触发时向知乎发送论文检索词。</p>
             <label class="s1-set-row">
               <span>知乎来源</span>
@@ -735,6 +742,7 @@
     zhInput.disabled = false;
     overlay.querySelector('#s1-zhihu-remove').checked = false;
     overlay.querySelector('#s1-zhihu-remove-row').hidden = zhSrc !== 'settings';
+    overlay.querySelector('#s1-discussion-retitle').checked = s.discussion_retitle === true;
 
     overlay.querySelector('#s1-diag-path').textContent = s.settings_path || 'store/workspaces/settings.json';
     const diagSel = overlay.querySelector('#s1-diag-provider');
@@ -748,6 +756,7 @@
     }
 
     baseline = {
+      discussion_retitle: s.discussion_retitle === true,
       provider: s.provider || 'api',
       base: s.base || '',
       model: s.model || '',
@@ -787,6 +796,7 @@
     );
     return {
       values: {
+        discussion_retitle: overlay.querySelector('#s1-discussion-retitle').checked,
         provider: textProv,
         base: overlay.querySelector('#s1-api-base').value,
         model: overlay.querySelector('#s1-api-model').value,

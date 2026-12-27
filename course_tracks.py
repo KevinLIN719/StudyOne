@@ -22,7 +22,7 @@ SUFFIXES = {"pdf": {".pdf"}, "transcript": {".md", ".txt"},
             "video": {".mp4", ".mov", ".mkv", ".webm"}}
 PUBLIC_ASSET = ("asset_id", "track_id", "kind", "source_type", "display_name", "size_bytes",
                 "asset_version", "duration_s", "video_codec", "audio_codec", "browser_playable",
-                "status", "created_at")
+                "youtube", "status", "created_at")
 _RESERVED_BYTES = {}
 _UPLOAD_PREFIX = ".m1a-upload-"
 
@@ -349,6 +349,9 @@ class CourseTrack:
     @contextmanager
     def resolve_track_asset(self, aid, kind=None):
         row = self.asset(aid, kind)
+        if row["source_type"] == "youtube" and row["kind"] == "video":
+            yield row, None
+            return
         if row["source_type"] == "linked":
             with self.external(row["source_path"], registered=True) as (file, ident):
                 if any(ident[key] != row[key] for key in ("volume_serial", "file_index")):

@@ -89,6 +89,13 @@
     return '/pdf/' + rel;
   }
 
+  function normalizeModelErrorText(msg) {
+    if (typeof msg !== 'string' || !msg) return msg;
+    return msg
+      .replace(/点右上角「设置」填进去/g, '点击「打开设置」或在左上 StudyOne 菜单打开「设置」填写')
+      .replace(/右上角「?设置」?/g, '左上 StudyOne 菜单「设置」');
+  }
+
   function installFetchBridge() {
     if (bridgeInstalled || typeof global.fetch !== 'function') return;
     bridgeInstalled = true;
@@ -118,6 +125,23 @@
         const clone = response.clone();
         const data = await clone.json().catch(() => null);
         if (data?.doc_id) rememberDocument(data);
+      }
+      if (typeof rawUrl === 'string' && rawUrl.startsWith('/api/') && typeof response?.clone === 'function') {
+        const ctype = response.headers?.get?.('content-type') || response.headers?.get?.('Content-Type') || '';
+        if (!response.ok || ctype.includes('application/json')) {
+          const clone = response.clone();
+          const data = await clone.json().catch(() => null);
+          if (data && typeof data.error === 'string') {
+            const fixed = normalizeModelErrorText(data.error);
+            if (fixed !== data.error) {
+              return new Response(JSON.stringify({ ...data, error: fixed }), {
+                status: response.status,
+                statusText: response.statusText,
+                headers: { 'Content-Type': 'application/json; charset=utf-8' },
+              });
+            }
+          }
+        }
       }
       return response;
     };
@@ -165,9 +189,9 @@
       switcher.setAttribute('aria-label', 'StudyOne 工作区切换');
       switcher.innerHTML = `
         <a href="/" class="s1-rnav-link" title="返回 StudyOne 首页">首页</a>
-        <a href="/literature" class="s1-rnav-link"${workspace === 'literature' ? ' aria-current="page"' : ''}>文献</a>
-        <a href="/books" class="s1-rnav-link"${workspace === 'books' ? ' aria-current="page"' : ''}>书籍</a>
-        <a href="/code" class="s1-rnav-link">代码</a>`;
+        <a href="/literature" class="s1-rnav-link"${workspace === 'literature' ? ' aria-current="page"' : ''}>文献阅读</a>
+        <a href="/books" class="s1-rnav-link"${workspace === 'books' ? ' aria-current="page"' : ''}>技术书籍</a>
+        <a href="/code" class="s1-rnav-link">课程与知识学习</a>`;
       const brandMenu = doc.getElementById('brand-menu');
       if (brandMenu) brandMenu.after(switcher);
       else bar.prepend(switcher);
@@ -214,6 +238,7 @@
     rememberDocument,
     resolveDocId,
     pdfUrl,
+    normalizeModelErrorText,
     installFetchBridge,
     mountWorkspaceChrome,
     _docIdToPath: docIdToPath,
