@@ -15,7 +15,7 @@ import store
 class BookmarkLifecycleTests(unittest.TestCase):
     def test_upload_reopen_and_deleted_links(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             imported = root / 'papers' / 'imported'
             imported.mkdir(parents=True)
             pdf = server.m1_parse.pymupdf.open()

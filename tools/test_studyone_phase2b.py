@@ -14,7 +14,7 @@ import youtube_ingest
 class Phase2BYouTubeTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.ctx = workspace_store.WorkspaceContext("code", self.root)
 
     def tearDown(self):

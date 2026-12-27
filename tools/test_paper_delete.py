@@ -14,7 +14,7 @@ class PaperDeleteTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         (self.root/'papers/imported').mkdir(parents=True)
         patches = [patch.object(server,'ROOT',str(self.root)),patch.object(server,'PAPERS_DIR',str(self.root/'papers')),
                    patch.object(server,'DEMO',False),patch.object(store,'STORE_DIR',str(self.root/'store')),

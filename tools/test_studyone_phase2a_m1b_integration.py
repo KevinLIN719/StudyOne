@@ -24,7 +24,7 @@ _TINY_PNG = base64.b64decode(
 class Phase2AM1bIntegrationTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.ctx = workspace_store.WorkspaceContext("code", self.root)
         info = course_tracks.CourseTrack.create(self.ctx, {"track_id": "m1b-course", "title": "M1b Course"})
         self.track = course_tracks.CourseTrack(self.ctx, info["track_id"])

@@ -239,7 +239,7 @@ async function main() {
     'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
     'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
   ].find(file => fs.existsSync(file));
   assert(executable, 'Install Edge/Chrome/Chromium or set STUDYONE_TEST_BROWSER; this test requires an actual DOM.');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'studyone-receipt-'));
@@ -247,7 +247,7 @@ async function main() {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end('<!doctype html><html><body></body></html>');
   });
-  let browser;
+  let browser, shuttingDown = false, browserErrors = '';
   const pending = new Map();
   let sequence = 0, buffer = '', sessionId;
   const errors = [];
@@ -255,12 +255,18 @@ async function main() {
   try {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     browser = spawn(executable, ['--headless=new', '--no-first-run', '--no-default-browser-check',
+      // Hosted Linux CI may prohibit user namespaces; only synthetic local content is loaded.
+      ...(process.env.CI && process.platform === 'linux' ? ['--no-sandbox'] : []),
       '--disable-background-networking', '--disable-sync', '--disable-extensions', '--disable-gpu',
       '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', `--user-data-dir=${profile}`,
-      '--remote-debugging-pipe', 'about:blank'], { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+      '--remote-debugging-pipe', 'about:blank'], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
     const rejectAll = error => { for (const entry of pending.values()) entry.reject(error); pending.clear(); };
     browser.on('error', rejectAll);
-    browser.on('exit', () => rejectAll(new Error('Browser exited before test completed')));
+    browser.stderr.setEncoding('utf8').on('data', chunk => { browserErrors = (browserErrors + chunk).slice(-3000); });
+    browser.on('exit', code => { if (!shuttingDown) rejectAll(new Error(`Browser exited (${code}): ${browserErrors}`)); });
+    for (const pipe of [browser.stdio[3], browser.stdio[4]]) {
+      pipe.on('error', error => { if (!shuttingDown) rejectAll(new Error(`Browser pipe ${error.code}: ${browserErrors}`)); });
+    }
     browser.stdio[4].setEncoding('utf8').on('data', chunk => {
       buffer += chunk;
       const messages = buffer.split('\0'); buffer = messages.pop();
@@ -297,6 +303,7 @@ async function main() {
     for (const check of result.result.value) console.log(`PASS ${check}`);
     console.log(`PASS ${result.result.value.length} actual DOM receipt scenarios`);
   } finally {
+    shuttingDown = true;
     clearTimeout(timeout);
     if (browser && browser.exitCode === null) {
       const exited = new Promise(resolve => browser.once('exit', resolve));
