@@ -1,6 +1,6 @@
 const fs = require('fs'), vm = require('vm'), assert = require('assert/strict');
 const html = fs.readFileSync('web/reader.html', 'utf8');
-const script = html.split('<script>')[1].split('</script>')[0];
+const script = html.split('<script>').find(s => s.includes('function select(')).split('</script>')[0];
 new vm.Script(script); // Parse the full production script, even though tests isolate functions below.
 function section(start, end) { return script.slice(script.indexOf(start), script.indexOf(end, script.indexOf(start))); }
 const source = section('const noteDrafts =', 'async function run()') +

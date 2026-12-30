@@ -100,7 +100,7 @@ async function scenarios() {
   db.a[0].status = 'running'; await tick();
   check(c.getState().currentStatus.status === 'running', 'Scheduled polling must render running');
   check(el('s1-ingest-progress-slot').querySelector('[data-prog-cancel="yt-1"]'), 'Real DOM must contain cancel action');
-  c.close(); check(timers.size === 0, 'Close stops polling');
+  c.close(); check(timers.size === 1, 'Closing keeps one background poll for the active queue');
   await open();
   check(c.getState().currentLecId === 'yt-1' && c.getState().currentStatus.status === 'running', 'Reopen restores accepted receipt');
   db.a[0].status = 'draft_ready'; await tick();

@@ -1,90 +1,164 @@
+/* StudyOne Unified Button System (--accent + color-mix driven, with reader-safe fallbacks) */
 :root {
-  --button-ink: #954721;
-  --button-soft: #f9eee5;
-  --button-hover: #f2e1d3;
-  --button-primary: color-mix(in srgb, var(--accent) 92%, white);
+  --btn-paper: var(--c-paper, var(--paper, #ffffff));
+  --btn-ink: var(--c-ink, var(--ink, #1a1d1f));
+  --btn-muted: var(--c-muted, var(--muted, #5b6268));
+  --btn-line: var(--c-line, var(--line, #d9dcd8));
+  --btn-on-accent: var(--on-accent, var(--c-on-accent, #ffffff));
+  --btn-danger: var(--c-danger, #a63a2f);
+
+  --button-ink: color-mix(in srgb, var(--accent, #1f5c8a) 82%, var(--btn-ink));
+  --button-soft: color-mix(in srgb, var(--accent, #1f5c8a) 10%, var(--btn-paper));
+  --button-hover: color-mix(in srgb, var(--accent, #1f5c8a) 18%, var(--btn-paper));
+  --button-primary: var(--accent, #1f5c8a);
+  --button-primary-hover: color-mix(in srgb, var(--accent, #1f5c8a) 86%, var(--btn-ink));
 }
+
+html:not([data-reader-theme]) [data-space] {
+  --button-ink: color-mix(in srgb, var(--accent, #1f5c8a) 82%, var(--btn-ink));
+  --button-soft: color-mix(in srgb, var(--accent, #1f5c8a) 10%, var(--btn-paper));
+  --button-hover: color-mix(in srgb, var(--accent, #1f5c8a) 18%, var(--btn-paper));
+  --button-primary: var(--accent, #1f5c8a);
+  --button-primary-hover: color-mix(in srgb, var(--accent, #1f5c8a) 86%, var(--btn-ink));
+}
+
 body button,
+body .btn,
 body :is(#bar, #panel, #readalong-card, #delete-paper-dialog, .setacts, header) button {
   appearance: none;
   font-family: inherit;
-  font-size: 12.5px;
-  line-height: 1.65;
+  font-size: var(--fs-sm, 13.5px);
+  min-height: var(--control-h, 32px);
+  line-height: 1.3;
   padding: 4px 10px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: var(--r-s, 6px);
   background: var(--button-soft);
   color: var(--button-ink);
   cursor: pointer;
   box-shadow: none;
-  transition: background-color .15s, color .15s, box-shadow .15s;
+  transition: background-color .15s, color .15s, border-color .15s, box-shadow .15s;
 }
+
 body button:hover:not(:disabled),
+body .btn:hover:not(:disabled),
 body :is(#bar, #panel, #readalong-card, #delete-paper-dialog, .setacts, header) button:hover:not(:disabled) {
   background: var(--button-hover);
-  color: #773713;
+  color: var(--btn-ink);
   border-color: transparent;
 }
-body button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
+
+body button:focus-visible,
+body .btn:focus-visible {
+  outline: 2px solid var(--accent, #1f5c8a);
+  outline-offset: 2px;
 }
-body button:disabled { opacity: .45; cursor: default; }
+
+body button:disabled,
+body .btn:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+/* Unified button variants: primary / secondary (outlined) / ghost */
+body .btn--secondary {
+  background: transparent;
+  color: var(--btn-ink);
+  border-color: var(--btn-line);
+}
+body .btn--secondary:hover:not(:disabled) {
+  background: var(--button-soft);
+  border-color: var(--accent, var(--btn-ink));
+  color: var(--btn-ink);
+}
+
+body .btn--ghost {
+  background: transparent;
+  color: var(--btn-muted);
+  border-color: transparent;
+}
+body .btn--ghost:hover:not(:disabled) {
+  background: var(--button-soft);
+  color: var(--btn-ink);
+}
+
 body :is(#go, #askgo, #figure-explain, #repro-evaluate, #setsave),
 body button.primary,
+body .btn--primary,
 body #panel button.noteadd {
   background: var(--button-primary);
-  color: #fffdf8;
+  color: var(--btn-on-accent);
   border-color: transparent;
 }
 body :is(#go, #askgo, #figure-explain, #repro-evaluate, #setsave):hover:not(:disabled),
 body button.primary:hover:not(:disabled),
-body #panel button.noteadd:hover:not(:disabled) { background: #a25535; color: #fffdf8; }
+body .btn--primary:hover:not(:disabled),
+body #panel button.noteadd:hover:not(:disabled) {
+  background: var(--button-primary-hover);
+  color: var(--btn-on-accent);
+}
+
 body #bar #figure-toggle[aria-pressed="true"],
-body #panel #rhead button.on { background: var(--button-primary); color: #fffdf8; }
+body #panel #rhead button.on {
+  background: var(--button-primary);
+  color: var(--btn-on-accent);
+}
+
 body #tabs button.tab {
   background: transparent;
-  color: #8a6c57;
+  color: var(--btn-muted);
   border: 0;
-  border-radius: 6px 6px 0 0;
+  border-radius: var(--r-s, 6px) var(--r-s, 6px) 0 0;
   padding: 6px 10px;
   margin-bottom: 0;
 }
 body #tabs button.tab.on {
-  color: var(--accent);
-  background: #faeee5;
-  box-shadow: inset 0 -2px var(--accent);
+  color: var(--accent, #1f5c8a);
+  background: var(--button-soft);
+  box-shadow: inset 0 -2px var(--accent, #1f5c8a);
 }
+
 body #panel button.cite,
 body #readalong-card button.readalong-link,
 body button.readalong-link {
   display: inline;
-  background: #faf1e9;
+  min-height: 0;
+  background: var(--button-soft);
   color: var(--button-ink);
   border: 0;
-  border-radius: 4px;
-  padding: 0 4px;
+  border-radius: var(--r-s, 6px);
+  padding: 0 5px;
   font: inherit;
 }
+
 body #panel button.record-delete,
 body #panel button.notedel,
 body #readalong-card header button {
+  min-height: var(--control-h-sm, 28px);
   background: transparent;
-  color: #ab7455;
+  color: var(--btn-muted);
   border: 0;
-  padding: 4px;
+  padding: 4px 6px;
 }
 body #panel button.record-delete:hover:not(:disabled),
 body #panel button.notedel:hover:not(:disabled),
 body #bar #delete-paper:hover:not(:disabled),
-body #delete-paper-dialog #delete-paper-confirm:hover:not(:disabled) { background: #f8ded4; color: #a13e29; }
+body #delete-paper-dialog #delete-paper-confirm:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--btn-danger) 14%, var(--btn-paper));
+  color: var(--btn-danger);
+}
+
 body #panel .legend button {
+  min-height: 0;
   padding: 2px 7px;
   color: #fff;
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--r-s, 6px);
 }
-body #panel .legend button.on { outline: 2px solid rgba(181, 143, 111, .32); outline-offset: 2px; }
+body #panel .legend button.on {
+  outline: 2px solid color-mix(in srgb, var(--accent, #1f5c8a) 38%, transparent);
+  outline-offset: 2px;
+}
 body #panel .legend button:hover:not(:disabled) { color: #fff; filter: brightness(.94); }
 body #panel .legend button.role-all { background: var(--button-primary); }
 body #panel .legend button.mk-背景 { background: #8a8f98; }
@@ -102,70 +176,77 @@ body #panel .legend button.mk-背景 { background-image: none; }
 body #panel .legend button.role-all,
 body #panel .legend button.role-all:hover:not(:disabled) { background: var(--button-primary); }
 
-body #panel #sumcard { --claim-fill: #f7f2e9; }
+body #panel #sumcard {
+  --claim-fill: color-mix(in srgb, var(--accent, #1f5c8a) 6%, var(--btn-paper));
+}
 body #panel #sumcard button.claim,
 body #panel #task-guide button.claim {
-  background: var(--claim-fill, #f7f2e9);
-  color: var(--ink);
-  border: 1px solid #e9e1d5;
+  background: var(--claim-fill, var(--button-soft));
+  color: var(--btn-ink);
+  border: 1px solid var(--btn-line);
   padding: 7px 9px;
   font: inherit;
 }
 body #panel #sumcard button.claim:hover:not(:disabled),
 body #panel #task-guide button.claim:hover:not(:disabled) {
-  background: #f3ecdf;
-  color: var(--ink);
-  border-color: rgba(181, 143, 111, .32);
+  background: var(--button-soft);
+  color: var(--btn-ink);
+  border-color: color-mix(in srgb, var(--accent, #1f5c8a) 36%, var(--btn-line));
 }
 body #panel #sumpane,
 body #panel #sumcard,
 body #panel #terms {
-  background: var(--paper);
+  background: var(--btn-paper);
 }
 body #panel .rep button.rk {
-  background:#fdf5e6;
-  color:var(--ink);
-  border:1px solid #ddc9a6;
+  background: color-mix(in srgb, var(--accent, #1f5c8a) 7%, var(--btn-paper));
+  color: var(--btn-ink);
+  border: 1px solid var(--btn-line);
 }
 body #panel .rep button.rk:hover:not(:disabled) {
-  background:#fdf5e6;
-  color:var(--ink);
-  border-color:#cbb28a;
+  background: var(--button-soft);
+  color: var(--btn-ink);
+  border-color: color-mix(in srgb, var(--accent, #1f5c8a) 32%, var(--btn-line));
 }
 body #readalong-card button.readalong-choice {
   padding: 8px;
   border: 1px solid transparent;
-  background: #fcf3eb;
+  background: var(--button-soft);
   color: var(--button-ink);
 }
 body #readalong-card button.readalong-choice[aria-pressed="true"] {
-  background: #f5e4d4;
-  box-shadow: inset 0 0 0 1px #bd835c;
+  background: var(--button-hover);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent, #1f5c8a) 55%, var(--btn-line));
 }
 @media (prefers-reduced-motion: reduce) {
-  body button { transition: none; }
+  body button,
+  body .btn {
+    transition: none;
+  }
 }
 
 body #bar #go {
   background: var(--button-primary);
-  color: #fffdf8;
+  color: var(--btn-on-accent);
 }
 body #bar #go:hover:not(:disabled) {
-  background: #a25535;
-  color: #fffdf8;
+  background: var(--button-primary-hover);
+  color: var(--btn-on-accent);
 }
 
 /* Fill the floating figure-link container uniformly to avoid nested backgrounds. */
 body .readalong-edge {
   background: var(--button-soft);
-  border: 1px solid #d9bca5;
+  border: 1px solid color-mix(in srgb, var(--accent, #1f5c8a) 26%, var(--btn-line));
+  border-radius: var(--r-s, 6px);
   padding: 2px;
-  box-shadow: 0 2px 6px #71432312;
+  box-shadow: 0 2px 6px rgba(18, 22, 28, 0.08);
 }
 body .readalong-edge button.readalong-link {
+  min-height: 0;
   background: transparent;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--r-s, 6px);
   padding: 2px 6px;
 }
 body .readalong-edge button.readalong-link:hover:not(:disabled) {
@@ -173,29 +254,53 @@ body .readalong-edge button.readalong-link:hover:not(:disabled) {
 }
 
 body #panel .rep button.st {
-  background:#eaf3e8;
-  color:#386648;
-  border:1px solid #bfd5b9;
+  background: color-mix(in srgb, var(--c-ok, #1f6b54) 11%, var(--btn-paper));
+  color: var(--c-ok, #1f6b54);
+  border: 1px solid color-mix(in srgb, var(--c-ok, #1f6b54) 30%, var(--btn-line));
 }
 body #panel .rep button.st:hover:not(:disabled) {
-  background:#e0eddd;
-  color:#2f593d;
-  border-color:#aac5a5;
+  background: color-mix(in srgb, var(--c-ok, #1f6b54) 17%, var(--btn-paper));
+  color: var(--c-ok, #1f6b54);
+  border-color: color-mix(in srgb, var(--c-ok, #1f6b54) 45%, var(--btn-line));
 }
-#brand-menu {position:relative;flex:none}
+
+#brand-menu { position: relative; flex: none; }
 #bar #brand-menu > summary {
-  list-style:none;cursor:pointer;padding:3px 8px;border:1px solid rgba(180,83,42,.2);
-  border-radius:7px;background:transparent;white-space:nowrap;
+  list-style: none;
+  cursor: pointer;
+  min-height: var(--control-h, 32px);
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent, #1f5c8a) 24%, var(--btn-line));
+  border-radius: var(--r-s, 6px);
+  background: transparent;
+  white-space: nowrap;
 }
-#brand-menu > summary::-webkit-details-marker {display:none}
-#brand-menu > summary:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
-#brand-menu > summary span {font-weight:400;opacity:.6;margin-left:3px}
+#brand-menu > summary::-webkit-details-marker { display: none; }
+#brand-menu > summary:focus-visible { outline: 2px solid var(--accent, #1f5c8a); outline-offset: 2px; }
+#brand-menu > summary span { font-weight: 400; opacity: .6; margin-left: 3px; }
 #brand-menu-panel {
-  position:absolute;left:0;top:calc(100% + 8px);z-index:100;
-  width:164px;padding:6px;background:var(--paper);border:1px solid #e2cdbb;
-  border-radius:9px;box-shadow:0 6px 22px #54351e1a;
+  position: absolute;
+  left: 0;
+  top: calc(100% + 8px);
+  z-index: 100;
+  width: 164px;
+  padding: 6px;
+  background: var(--btn-paper);
+  border: 1px solid var(--btn-line);
+  border-radius: var(--r-m, 10px);
+  box-shadow: var(--shadow-float, 0 6px 22px rgba(18, 22, 28, 0.14));
 }
-body #bar #brand-menu-panel button {display:block;width:100%;margin:2px 0;text-align:left;background:transparent;padding:6px 10px}
-body #bar #brand-menu-panel button:hover:not(:disabled) {background:var(--button-soft)}
-#sumpane .summary-actions {display:flex;justify-content:flex-end;padding:8px 16px 0;background:var(--paper)}
-#sumpane .summary-actions button {font-size:11px;padding:3px 9px}
+body #bar #brand-menu-panel button {
+  display: block;
+  width: 100%;
+  min-height: var(--control-h-sm, 28px);
+  margin: 2px 0;
+  text-align: left;
+  background: transparent;
+  padding: 5px 10px;
+}
+body #bar #brand-menu-panel button:hover:not(:disabled) { background: var(--button-soft); }
+#sumpane .summary-actions { display: flex; justify-content: flex-end; padding: 8px 16px 0; background: var(--btn-paper); }
+#sumpane .summary-actions button { min-height: var(--control-h-sm, 28px); font-size: var(--fs-xs, 12px); padding: 3px 9px; }

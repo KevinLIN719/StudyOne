@@ -2,11 +2,13 @@
 import copy
 import contextvars
 import json
+import http.client
 import re
 import threading
 import time
 import uuid
 import urllib.request
+import urllib.error
 import tempfile
 
 import llm
@@ -147,6 +149,10 @@ def validate_images(images):
     return clean
 
 
+class IncompleteDiscussionError(RuntimeError):
+    """A streamed answer did not reach successful protocol completion."""
+
+
 def answer(parsed, question, idx, prior, emit, cancel, images=None):
     images = images or []
     context_images = images
@@ -182,23 +188,37 @@ def answer(parsed, question, idx, prior, emit, cancel, images=None):
         req = urllib.request.Request(cfg['base'] + '/chat/completions', data=json.dumps(body).encode(),
                                      headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg['key']})
         parts = []
-        with llm._open(req, 180) as response:
-            for line in response:
-                if cancel.is_set():
-                    raise RuntimeError('已停止')
-                if not line.startswith(b'data:'):
-                    continue
-                raw = line[5:].strip()
-                if raw == b'[DONE]':
-                    break
-                event = json.loads(raw)
-                for choice in event.get('choices', []):
-                    if choice.get('finish_reason') in ('length', 'content_filter'):
-                        raise RuntimeError('回答未完整生成，请重试')
-                    chunk = choice.get('delta', {}).get('content') or ''
-                    parts.append(chunk)
-                    if chunk:
-                        emit(delta=chunk)
+        completed = False
+        try:
+            with llm._open(req, 180) as response:
+                for line in response:
+                    if cancel.is_set():
+                        raise RuntimeError('\u5df2\u505c\u6b62')
+                    if not line.startswith(b'data:'):
+                        continue
+                    raw = line[5:].strip()
+                    if raw == b'[DONE]':
+                        completed = True
+                        break
+                    event = json.loads(raw)
+                    if not isinstance(event, dict) or 'error' in event:
+                        raise IncompleteDiscussionError('\u6a21\u578b\u8fd4\u56de\u9519\u8bef\u4e8b\u4ef6\uff0c\u56de\u7b54\u672a\u5b8c\u6210\u4e14\u672a\u4fdd\u5b58\uff0c\u8bf7\u91cd\u8bd5')
+                    for choice in event.get('choices', []):
+                        finish = choice.get('finish_reason')
+                        if finish is not None:
+                            if finish != 'stop':
+                                raise IncompleteDiscussionError('\u56de\u7b54\u672a\u5b8c\u6574\u751f\u6210\uff0c\u672a\u4fdd\u5b58\u4e3a\u5b8c\u6574\u56de\u7b54\uff0c\u8bf7\u91cd\u8bd5')
+                            completed = True
+                        chunk = choice.get('delta', {}).get('content') or ''
+                        parts.append(chunk)
+                        if chunk:
+                            emit(delta=chunk)
+                    if completed:
+                        break
+        except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError, TypeError, AttributeError) as exc:
+            raise IncompleteDiscussionError('\u56de\u7b54\u4f20\u8f93\u4e2d\u65ad\uff0c\u672a\u4fdd\u5b58\u4e3a\u5b8c\u6574\u56de\u7b54\uff0c\u8bf7\u91cd\u8bd5') from exc
+        if not completed:
+            raise IncompleteDiscussionError('\u56de\u7b54\u672a\u6536\u5230\u5b8c\u6210\u4fe1\u53f7\uff0c\u672a\u4fdd\u5b58\u4e3a\u5b8c\u6574\u56de\u7b54\uff0c\u8bf7\u91cd\u8bd5')
         text = ''.join(parts)
     if cancel.is_set() or not text.strip():
         raise RuntimeError('已停止或未返回回答')
@@ -303,7 +323,7 @@ def handle(handler, payload):
         cancel.set()
     except Exception as exc:
         try:
-            emit(error=str(exc))
+            emit(error=str(exc), incomplete=isinstance(exc, IncompleteDiscussionError))
         except (ConnectionError, OSError, UnboundLocalError):
             cancel.set()
     finally:

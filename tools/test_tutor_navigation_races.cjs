@@ -265,3 +265,46 @@ test('asset response from before publication cannot repopulate the invalidated c
   assert.equal(h.c.state.trackAssets.get('t')[0].source_type, 'youtube');
   assert.equal(h.renders.at(-1).videoAsset.source_type, 'youtube');
 });
+
+test('catalog retry preserves the currently selected non-first session', async () => {
+  const first = session('first'), selected = {...session('selected'), course_id:'a/main'};
+  const h = harness(r => {
+    if (r.url.endsWith('/tracks')) return {tracks:[]};
+    if (r.url.includes('/courses')) return {courses:{'a/main':{title:'A'}}};
+    if (r.url.includes('/sessions/selected')) return selected;
+    if (r.url.includes('/sessions')) return {sessions:[first,selected]};
+    return {};
+  });
+  h.c.state.activeSession = selected;
+  await h.c.retryCatalogLoad({applyDeepLink:false});
+  assert.equal(h.c.state.activeSession.session_id, 'selected');
+});
+
+test('unpublished lecture resume opens its receipt without loading or creating an unrelated session', async () => {
+  const h = harness(r => {
+    if(r.url.endsWith('/tracks'))return {tracks:[{track_id:'t'}]};
+    if(r.url.includes('/courses'))return {courses:{'unrelated/main':{}},skill_graph:{nodes:[]}};
+    return {};
+  }, '?track=t&lecture=draft-1');
+  await h.c.init();
+  assert.equal(h.opens.at(-1).trackId, 't');
+  assert.equal(h.opens.at(-1).lectureId, 'draft-1');
+  assert.equal(h.requests.filter(r=>r.url.includes('/sessions')).length,0);
+  assert.equal(h.requests.filter(r=>r.method==='POST').length,0);
+});
+
+test('navigating away while the resume receipt reloads tracks prevents a late wrong-track modal', async () => {
+  for(const published of [true,false]){
+    const gate=deferred();let tracks=0;
+    const h=harness(r=>{
+      if(r.url.endsWith('/tracks'))return ++tracks===2?gate.promise:{tracks:[{track_id:'t'}]};
+      if(r.url.includes('/courses'))return {courses:{target:{}},skill_graph:{nodes:published?[{lec_id:'draft-1',course_id:'target'}]:[]}};
+      return {};
+    },'?track=t&lecture=draft-1');
+    const opening=h.c.init();await tick();
+    h.c.state.currentTrack='other';h.c.state.navigationEpoch++;
+    gate.resolve({tracks:[{track_id:'other'}]});await opening;
+    assert.equal(h.opens.length,0);
+    assert.equal(h.requests.filter(r=>r.url.includes('/sessions')).length,0);
+  }
+});

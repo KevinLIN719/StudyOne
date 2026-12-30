@@ -22,11 +22,14 @@ class JsonResponse(unittest.TestCase):
                     handler.send_response.assert_called_once_with(200)
                     self.assertEqual(handler.wfile.write.call_count, int(phase == "body"))
 
-    def test_other_errors_propagate(self):
+    def test_invalid_response_returns_safe_error(self):
         handler = Mock(close_connection=False)
-        with self.assertRaises(TypeError):
-            server.Handler.send_json(handler, object())
-        handler.send_response.assert_not_called()
+        server.Handler.send_json(handler, object())
+        handler.send_response.assert_called_once_with(500)
+        handler.wfile.write.assert_called_once_with('{"error": "响应数据格式错误"}'.encode())
+
+    def test_unexpected_io_error_propagates(self):
+        handler = Mock(close_connection=False)
         handler.wfile.write.side_effect = OSError("unexpected")
         with self.assertRaisesRegex(OSError, "unexpected"):
             server.Handler.send_json(handler, {})

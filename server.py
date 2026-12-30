@@ -9,7 +9,6 @@ import io
 import copy
 import time
 import socket
-import math
 import logging
 from urllib.parse import parse_qs, unquote, urlsplit, urlencode
 
@@ -50,6 +49,7 @@ DEMO = os.environ.get("PAPERPRISM_DEMO") == "1"
 # Serialize all store read-modify-write operations and concurrent uploads.
 _STORE_LOCK = workspaces.LOCK
 _POOLS = {}
+_SUMMARY_POOLS = {}
 _LEGACY_TUTOR_LIMIT = threading.BoundedSemaphore(2)
 _COURSE_INGEST = {}
 _COURSE_UPLOAD_SLOTS = threading.BoundedSemaphore(2)
@@ -62,7 +62,105 @@ def task_pool():
     with _STORE_LOCK:
         if root not in _POOLS:
             _POOLS[root] = workspace_tasks.TaskPool(root)
+            _SUMMARY_POOLS.pop(root, None)
         return _POOLS[root]
+
+
+def summary_tasks(*, include_diagnostics=False, refresh=False):
+    """Home uses cache; explicit diagnostics refresh disk without recovery writes."""
+    root = workspaces.WorkspaceContext("code", Path(ROOT).resolve()).state.parent
+    with _STORE_LOCK:
+        live = _POOLS.get(root)
+        if refresh or (live is None and root not in _SUMMARY_POOLS):
+            _SUMMARY_POOLS[root] = workspace_tasks.TaskPool(root, recover=False)
+        pool = _SUMMARY_POOLS[root] if refresh or live is None else live
+    rows = pool.summaries()
+    if refresh and live is not None:
+        indexed = {(row["workspace"], row["task_id"]): row for row in rows}
+        for row in live.summaries():
+            key = (row["workspace"], row["task_id"])
+            disk = indexed.get(key)
+            if (row["status"] in ("queued", "running", "cancelling")
+                    or (disk is not None and row["updated_at"] > disk["updated_at"])):
+                indexed[key] = row
+        rows = list(indexed.values())
+    if include_diagnostics:
+        return rows, len(getattr(pool, "recovery_diagnostics", ()))
+    return rows
+
+
+def _summary_problem(event, exc):
+    logging.getLogger(__name__).warning("Summary metadata skipped event=%s code=%s", event, type(exc).__name__)
+
+
+def _summary_name(value):
+    """Only a basename is public; credential-like names use a neutral label."""
+    fallback = "\u6587\u6863.pdf"
+    if not isinstance(value, str):
+        return fallback
+    name = value.replace("\\", "/").rsplit("/", 1)[-1].split("?", 1)[0].split("#", 1)[0].strip()
+    if (not name or len(name) > 200 or any(ord(c) < 32 for c in name) or ":" in name or "@" in name
+            or re.search(r"(?i)(bearer\s|(?:api[_-]?key|token|password|secret)\s*[:=_-]|\bsk-[\w-]{8,})", name)):
+        return fallback
+    return name
+
+
+def _course_session_href(tid, sid, course):
+    if (not isinstance(tid, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", tid)
+            or not isinstance(sid, str) or not re.fullmatch(r"[a-f0-9]{32}", sid)
+            or not isinstance(course, str) or len(course) > 200):
+        return None
+    pattern = r"[\w-]+/[\w-]+" if tid == course_tracks.BUILTIN else r"track/" + re.escape(tid) + r"/[\w-]+"
+    if not re.fullmatch(pattern, course):
+        return None
+    return "/learn?" + urlencode({"track": tid, "course": course, "session": sid})
+
+
+def recent_documents(context):
+    """The same document/access metadata as documents(), without delete recovery."""
+    import review_queue
+    access = _summary_json(context.state / "access.json")
+    rows = []
+    with _STORE_LOCK:
+        for path in (context.state / "documents").glob("*.json"):
+            if not workspaces.SHA.fullmatch(path.stem):
+                continue
+            item = context.lookup(path.stem)
+            if not item or item.get("doc_id") != path.stem or not isinstance(item.get("name"), str):
+                continue
+            updated = review_queue._timestamp(item.get("updated"))
+            visited = review_queue._timestamp(access.get(path.stem), item.get("updated"))
+            rows.append({"doc_id": path.stem, "name": _summary_name(item["name"]),
+                         "updated": updated, "last_accessed": visited})
+    return sorted(rows, key=lambda row: (row["last_accessed"], row["updated"]), reverse=True)
+
+
+def continue_learning(recent):
+    """Select one valid latest target from already-read metadata; titles expose no user text."""
+    import review_queue
+    titles = {"literature": "\u7ee7\u7eed\u6587\u732e\u9605\u8bfb", "books": "\u7ee7\u7eed\u4e66\u7c4d\u9605\u8bfb",
+              "code": "\u7ee7\u7eed\u8bfe\u7a0b\u5b66\u4e60"}
+    candidates = []
+    for workspace in workspaces.WORKSPACES:
+        for row in recent.get(workspace, []):
+            updated = row.get("updated_at") if workspace == "code" else row.get("updated")
+            stamp = review_queue._number(row.get("last_accessed"))
+            if stamp <= 0:
+                stamp = review_queue._number(updated)
+            if stamp <= 0:
+                continue
+            if workspace == "code":
+                tid, sid, course = row.get("track_id"), row.get("session_id"), row.get("course_id")
+                href = _course_session_href(tid, sid, course)
+                if href is None:
+                    continue
+            else:
+                doc = row.get("doc_id")
+                if not isinstance(doc, str) or not workspaces.SHA.fullmatch(doc):
+                    continue
+                href = "/" + workspace + "?" + urlencode({"doc": doc})
+            candidates.append({"workspace": workspace, "title": titles[workspace], "updated_at": stamp, "href": href})
+    return max(candidates, key=lambda item: item["updated_at"], default=None)
 
 
 def course_ingest_manager(context):
@@ -76,13 +174,19 @@ def course_ingest_manager(context):
 def _summary_json(path):
     try:
         value = json.loads(workspaces.WorkspaceContext.isolated(path).read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
+        if not isinstance(value, dict):
+            raise ValueError("Expected metadata object")
+        return value
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        _summary_problem("json_invalid", exc)
         return {}
 
 
 def recent_course_sessions(context):
     """Local metadata only; never serialize messages, drafts or model configs."""
+    import review_queue
     scopes = [(course_tracks.BUILTIN, context.state)]
     for path in (context.state / "tracks").glob("*/track.json"):
         try:
@@ -97,16 +201,15 @@ def recent_course_sessions(context):
         for path in (state / "sessions").glob("*.json"):
             row = _summary_json(path)
             sid, course = row.get("session_id"), row.get("course_id")
-            if (not isinstance(sid, str) or not re.fullmatch(r"[0-9a-f]{32}", sid)
-                    or sid != path.stem or not isinstance(course, str) or len(course) > 200):
+            href = _course_session_href(tid, sid, course)
+            if href is None or sid != path.stem:
+                if row:
+                    _summary_problem("session_identity_invalid", ValueError())
                 continue
-            updated = row.get("updated_at", 0)
-            updated = updated if type(updated) in (int, float) and math.isfinite(updated) else 0
-            visited = access.get(sid, updated)
-            visited = visited if type(visited) in (int, float) and math.isfinite(visited) else updated
+            updated = review_queue._timestamp(row.get("updated_at"))
+            visited = review_queue._timestamp(access.get(sid), row.get("updated_at"))
             result.append({"track_id": tid, "course_id": course, "session_id": sid,
-                           "updated_at": updated, "last_accessed": visited,
-                           "href": "/learn?" + urlencode({"track": tid, "course": course, "session": sid})})
+                           "updated_at": updated, "last_accessed": visited, "href": href})
     return sorted(result, key=lambda row: row["last_accessed"], reverse=True)
 
 
@@ -126,14 +229,31 @@ def task_links(row):
     claims = {"workspace": row["workspace"]}
     if tid:
         claims["track"] = tid
+    href = "/learn?" + urlencode({"track": tid}) if tid else "/" + row["workspace"]
+    if not tid and row.get("doc_id"):
+        href += "?" + urlencode({"doc": row["doc_id"]})
     return {**row, "source": "task", "track_id": tid,
-            "href": "/learn?" + urlencode({"track": tid}) if tid else "/" + row["workspace"],
+            "href": href,
             "cancel_url": "/api/tasks/" + row["task_id"] + "/cancel?" + urlencode(claims)}
 
 
-def ingest_task_summaries(context):
+def ingest_task_summaries(context, *, active_only=False):
+    # jobs is updated under the same lock on submit, queued cancel and worker exit.
+    # Do not construct a manager here: startup recovery is a mutating operation.
+    with _STORE_LOCK:
+        if active_only:
+            manager = _COURSE_INGEST.get(context.state)
+            paths = [run.track.lecture(run.lecture) / "manifest.json"
+                     for run in manager.jobs.values()] if manager else []
+        else:
+            paths = list((context.state / "tracks").glob("*/lectures/*/manifest.json"))
+        return _ingest_summaries(paths, active_only=active_only)
+
+
+def _ingest_summaries(paths, *, active_only):
+    import review_queue
     rows = []
-    for path in (context.state / "tracks").glob("*/lectures/*/manifest.json"):
+    for path in paths:
         row = _summary_json(path)
         tid, lid = path.parents[2].name, path.parent.name
         try:
@@ -141,8 +261,14 @@ def ingest_task_summaries(context):
             course_tracks.identifier(lid)
         except ValueError:
             continue
-        if row.get("status") not in {"queued", "running", "cancelling", "cancelled", "failed",
+        if not isinstance(row.get("status"), str):
+            if row:
+                _summary_problem("ingest_status_invalid", ValueError())
+            continue
+        if row["status"] not in {"queued", "running", "cancelling", "cancelled", "failed",
                                      "interrupted", "draft_ready", "published", "complete"}:
+            continue
+        if active_only and row["status"] not in {"queued", "running", "cancelling"}:
             continue
         try:
             updated = path.stat().st_mtime
@@ -150,7 +276,7 @@ def ingest_task_summaries(context):
             continue
         rows.append({"task_id": "ingest:" + tid + ":" + lid, "source": "ingest", "workspace": "code",
                      "kind": "course_ingest", "track_id": tid, "lec_id": lid,
-                     "status": row["status"], "updated_at": updated,
+                     "status": row["status"], "updated_at": review_queue._timestamp(updated),
                      "href": "/learn?" + urlencode({"track": tid, "lecture": lid}),
                      "cancel_url": f"/api/workspaces/code/tracks/{tid}/lectures/{lid}/cancel"})
     return rows
@@ -497,13 +623,18 @@ def list_papers():
                                 "annots": len(d.get("annots") or {}),
                                 "notes": len(d.get("notes") or []),
                                 "asks": len(discussion.visible_asks(d))}
-        except Exception:
+        except store.StoreRecordError as exc:
+            it.update(cached=None, record_error=str(exc))
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
     return items
 
 
 def document_row(item):
-    data = discussion.public_book(store.load(item["sha"]) or {})
+    try:
+        data = discussion.public_book(store.load(item["sha"]) or {})
+    except store.StoreRecordError as exc:
+        return {**item, "cached": None, "record_error": str(exc)}
     cached = None
     if data.get("parse"):
         cached = {"sha": item["sha"], "summary": bool(data.get("summary")),
@@ -520,7 +651,12 @@ class Handler(SimpleHTTPRequestHandler):
             sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
     def send_json(self, obj, code=200):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        try:
+            body = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, OverflowError) as exc:
+            _summary_problem("response_json_invalid", exc)
+            body = json.dumps({"error": "\u54cd\u5e94\u6570\u636e\u683c\u5f0f\u9519\u8bef"}, ensure_ascii=False).encode("utf-8")
+            code = 500
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -627,12 +763,18 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(course_tracks.CourseTrack.create(context, payload), 201)
         track = course_tracks.CourseTrack(context, parts[0])
         tail = parts[1:]
+        if tail == ["tencent-meeting", "import"] and method == "POST":
+            import tencent_meeting_ingest
+            return self.send_json(tencent_meeting_ingest.import_items(
+                track, payload, course_ingest_manager(context), llm.snapshot()), 202)
         if tail == ["assets"] and method == "GET":
-            return self.send_json({"assets": [course_tracks.public_asset(asset) for asset in track.assets().values()]})
+            return self.send_json({"assets": track.public_assets()})
         if tail == ["assets", "link"] and method == "POST":
             return self.send_json(track.link(payload))
         if tail == ["assets", "upload"] and method == "POST":
             return self.course_upload(track)
+        if len(tail) == 3 and tail[0] == "assets" and tail[2] == "rename" and method == "POST":
+            return self.send_json(track.rename_asset(tail[1], (payload or {}).get("display_name")))
         if len(tail) == 2 and tail[0] == "assets" and method == "DELETE":
             return self.send_json(track.delete_asset(tail[1]))
         if len(tail) >= 3 and tail[0] == "assets" and method == "GET":
@@ -691,6 +833,11 @@ class Handler(SimpleHTTPRequestHandler):
             return self.course_bytes(frame_path.read_bytes(), "image/png")
         if len(tail) == 3 and tail[0] == "lectures":
             lec_id, action = tail[1:]
+            if action == "rename" and method == "POST":
+                import course_ingest
+                return self.send_json(course_ingest.rename_lecture(
+                    track, lec_id, (payload or {}).get("title"),
+                    rename_video=bool((payload or {}).get("rename_video", True))))
             if action == "framework" and method == "GET":
                 version = query.get("version", [None])[0]
                 draft = "draft" in query or version == "draft"
@@ -853,6 +1000,12 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json(media_preflight(require_asr=query.get("asr") == ["1"]))
                 finally:
                     _MEDIA_PROBE_SLOTS.release()
+            if path == "/api/workspaces/health-diagnostics":
+                if not self.local_study():
+                    return self.send_json({"error": "\u5065\u5eb7\u8bca\u65ad\u4ec5\u9650\u672c\u673a\u8bbf\u95ee"}, 403)
+                import health_diagnostics
+                rows, issues = summary_tasks(include_diagnostics=True, refresh=True)
+                return self.send_json(health_diagnostics.aggregate(Path(ROOT), rows, issues))
             if path == "/api/workspaces/summary":
                 if not self.local_study():
                     return self.send_json({"error": "工作区摘要仅限本机访问"}, 403)
@@ -879,6 +1032,20 @@ class Handler(SimpleHTTPRequestHandler):
                 _, _, _, ws, *pieces = path.split("/")
                 context = self.context(ws)
                 self.check_workspace(ws, query.get("workspace", []))
+                if pieces == ["resume-queue"]:
+                    if not self.local_study():
+                        return self.send_json({"error": "\u7eed\u529e\u6e05\u5355\u4ec5\u9650\u672c\u673a\u8bbf\u95ee"}, 403)
+                    if ws != "code":
+                        return self.send_json({"error": "\u7eed\u529e\u6e05\u5355\u4ec5\u652f\u6301\u8bfe\u7a0b\u5de5\u4f5c\u533a"}, 400)
+                    import review_queue
+                    return self.send_json(review_queue.resume(context))
+                if pieces == ["review-queue"]:
+                    if not self.local_study():
+                        return self.send_json({"error": "\u590d\u4e60\u6e05\u5355\u4ec5\u9650\u672c\u673a\u8bbf\u95ee"}, 403)
+                    if ws not in ("literature", "books"):
+                        return self.send_json({"error": "\u590d\u4e60\u6e05\u5355\u4ec5\u652f\u6301\u6587\u732e\u6216\u4e66\u7c4d\u5de5\u4f5c\u533a"}, 400)
+                    import review_queue
+                    return self.send_json(review_queue.aggregate(context))
                 if ws == "code":
                     if not self.local_study():
                         return self.send_json({"error": "仅限本机学习"}, 403)
@@ -919,6 +1086,8 @@ class Handler(SimpleHTTPRequestHandler):
             if not target.is_relative_to(Path(WEB_DIR).resolve()):
                 return self.send_json({"error": "forbidden"}, 403)
             return self.send_file(target)
+        except store.StoreRecordError as exc:
+            self.send_json({"error": str(exc), "code": "store_record_error"}, 409)
         except course_tracks.CourseError as exc:
             self.course_error(exc)
         except KeyError as exc:
@@ -933,10 +1102,10 @@ class Handler(SimpleHTTPRequestHandler):
 
     def workspace_summary(self):
         import study
-        tasks = task_pool().summaries()
+        tasks = summary_tasks()
         if self.local_study():
             tasks += ingest_task_summaries(self.context("code"))
-        result = {}
+        result, recent = {}, {}
         for ws in workspaces.WORKSPACES:
             context = self.context(ws)
             if ws == "code":
@@ -946,19 +1115,23 @@ class Handler(SimpleHTTPRequestHandler):
                     for path in (context.state / "tracks").glob("*/release.json"):
                         try:
                             with course_tracks.CourseTrack(context, path.parent.name).release() as (_, _, graph):
-                                count += len(graph.get("nodes", []))
-                        except (ValueError, OSError):
+                                if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
+                                    raise ValueError("Invalid release graph")
+                                count += len(graph["nodes"])
+                        except (ValueError, OSError, TypeError, AttributeError, RecursionError) as exc:
+                            _summary_problem("release_graph_invalid", exc)
                             continue
                 item = {"course_count": count, "active_sessions": len(rows),
                         "recent": rows[:5]}
             else:
-                rows = context.documents()
+                rows = recent_documents(context)
                 item = {"doc_count": len(rows),
                         "recent": [{**{k: row[k] for k in ("doc_id", "name", "updated")},
                                     "last_accessed": row.get("last_accessed", row["updated"])} for row in rows[:5]]}
             item["tasks"] = {state: sum(row["workspace"] == ws and row["status"] == state for row in tasks)
                              for state in ("queued", "running", "failed")}
             result[ws] = item
+            recent[ws] = rows
         root = Path(ROOT)
         legacy = (
             {"available": (root / "papers").is_dir(),
@@ -967,7 +1140,7 @@ class Handler(SimpleHTTPRequestHandler):
             if self.local_study()
             else {"available": False, "pdf_count": 0, "store_count": 0}
         )
-        return {"workspaces": result, "legacy": legacy}
+        return {"workspaces": result, "legacy": legacy, "continue_learning": continue_learning(recent)}
 
     def task_get(self, path, query):
         if not self.local_study():
@@ -982,7 +1155,7 @@ class Handler(SimpleHTTPRequestHandler):
             rows = [task_links(row) for row in pool.summaries(workspace, active_only=query.get("active") == ["1"])
                     if all_scopes or self.task_matches_track(row["workspace"], row["doc_id"], track)]
             if all_scopes and workspace in (None, "code"):
-                rows.extend(ingest_task_summaries(self.context("code")))
+                rows.extend(ingest_task_summaries(self.context("code"), active_only=query.get("active") == ["1"]))
             if query.get("active") == ["1"]:
                 rows = [r for r in rows if r["status"] in ("queued", "running", "cancelling")]
             rows.sort(key=lambda r: r.get("updated_at", 0), reverse=True)
@@ -1011,6 +1184,11 @@ class Handler(SimpleHTTPRequestHandler):
 
     def code_get(self, context, parts, query):
         import study
+        if parts == ["tencent-meeting", "status"]:
+            if not self.local_study():
+                return self.send_json({"error": "仅限本机同源访问"}, 403)
+            import tencent_meeting_ingest
+            return self.send_json(tencent_meeting_ingest.status(context.root))
         course = query.get("course", [None])[0]
         if parts == ["authorized-browse"]:
             return self.send_json(course_tracks.browse_authorized(
@@ -1218,6 +1396,9 @@ class Handler(SimpleHTTPRequestHandler):
             if namespace and ws == "code":
                 if not self.local_study():
                     return self.send_json({"error": "仅限本机学习"}, 403)
+                if len(parts) == 2 and parts[0] == "tencent-meeting":
+                    import tencent_meeting_ingest
+                    return self.send_json(tencent_meeting_ingest.browser_action(context.root, parts[1], payload))
                 track_id = query.get("track", [payload.get("track_id")])[0]
                 if payload.get("track_id") and payload["track_id"] != track_id:
                     raise ValueError("课程空间声明冲突")
@@ -1338,6 +1519,8 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"error": "仅限本机任务"}, 403)
                 return self.submit_document(context, route, payload)
             return Handler.dispatch_post(self, route, payload)
+        except store.StoreRecordError as exc:
+            return self.send_json({"error": str(exc), "code": "store_record_error"}, 409)
         except course_tracks.CourseError as exc:
             return self.course_error(exc)
         except workspace_tasks.QueueFull as exc:
@@ -1695,6 +1878,8 @@ class Handler(SimpleHTTPRequestHandler):
                 "summary": summary,
                 "meta": meta,
             })
+        except store.StoreRecordError as exc:
+            return self.send_json({"error": str(exc), "code": "store_record_error"}, 409)
         except Exception as exc:
             return self.send_json({"error": str(exc)}, 400)
 

@@ -92,6 +92,8 @@
     let activeChapterId = '';
     let source = null;
     let completedNextAction = null;
+    let mountEpoch = 0;
+    let cleanupDomListeners = null;
 
     const timeListeners = [];
     const endListeners = [];
@@ -224,43 +226,62 @@
       if (bannerEl) bannerEl.hidden = true;
     }
 
-    function bindVideoEvents() {
-      if (!videoEl) return;
-      videoEl.addEventListener?.('loadedmetadata', () => {
-        if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
-          durationHint = videoEl.duration;
+    function bindVideoEvents(targetVideo, epoch) {
+      if (!targetVideo) return () => {};
+      const isActive = () => epoch === mountEpoch && videoEl === targetVideo;
+      const handlers = [
+        ['loadedmetadata', () => {
+          if (!isActive()) return;
+          if (Number.isFinite(targetVideo.duration) && targetVideo.duration > 0) {
+            durationHint = targetVideo.duration;
+          }
+          renderMarkers();
+          emitState('ready');
+        }],
+        ['play', () => {
+          if (!isActive()) return;
+          hideCheckpointBanner();
+          emitState('playing');
+        }],
+        ['pause', () => {
+          if (!isActive()) return;
+          emitState('paused');
+        }],
+        ['seeking', () => {
+          if (!isActive()) return;
+          tracker.onSeek(targetVideo.currentTime);
+        }],
+        ['timeupdate', () => {
+          if (!isActive()) return;
+          const t = Number(targetVideo.currentTime || 0);
+          for (const cb of timeListeners) cb(t);
+          const check = tracker.onTimeUpdate(t);
+          if (check.shouldPause) {
+            pause();
+            showCheckpointBanner(check.chapter);
+            for (const cb of endListeners) cb(check.chapter);
+          }
+        }],
+        ['error', () => {
+          if (!isActive() || !errorEl) return;
+          errorEl.hidden = false;
+          errorEl.textContent = '视频加载失败（可能已移除本机目录授权、源文件移动或编码不受支持）。可先通过课件原页与逐字稿继续学习。';
+          emitState('error');
+        }],
+      ];
+      for (const [type, fn] of handlers) {
+        targetVideo.addEventListener?.(type, fn);
+      }
+      return () => {
+        for (const [type, fn] of handlers) {
+          targetVideo.removeEventListener?.(type, fn);
         }
-        renderMarkers();
-        emitState('ready');
-      });
-      videoEl.addEventListener?.('play', () => {
-        hideCheckpointBanner();
-        emitState('playing');
-      });
-      videoEl.addEventListener?.('pause', () => emitState('paused'));
-      videoEl.addEventListener?.('seeking', () => {
-        tracker.onSeek(videoEl.currentTime);
-      });
-      videoEl.addEventListener?.('timeupdate', () => {
-        const t = Number(videoEl.currentTime || 0);
-        for (const cb of timeListeners) cb(t);
-        const check = tracker.onTimeUpdate(t);
-        if (check.shouldPause) {
-          pause();
-          showCheckpointBanner(check.chapter);
-          for (const cb of endListeners) cb(check.chapter);
-        }
-      });
-      videoEl.addEventListener?.('error', () => {
-        if (!errorEl) return;
-        errorEl.hidden = false;
-        errorEl.textContent = '视频加载失败（可能已移除本机目录授权、源文件移动或编码不受支持）。可先通过课件原页与逐字稿继续学习。';
-        emitState('error');
-      });
+      };
     }
 
     function mount(host, nextSource) {
       destroy();
+      const myEpoch = ++mountEpoch;
       container = host;
       source = nextSource || null;
       durationHint = Number(source?.duration_s || 0);
@@ -292,11 +313,17 @@
       warnEl = container.querySelector?.('[data-player-warn]') || null;
       errorEl = container.querySelector?.('[data-player-error]') || null;
 
-      container.querySelector?.('[data-ap-quiz]')?.addEventListener('click', () => {
+      const quizBtn = container.querySelector?.('[data-ap-quiz]') || null;
+      const nextBtn = container.querySelector?.('[data-ap-next]') || null;
+      const replayBtn = container.querySelector?.('[data-ap-replay]') || null;
+
+      const onQuizClick = () => {
+        if (myEpoch !== mountEpoch) return;
         hideCheckpointBanner();
         options.onCheckpointQuiz?.(tracker.getChapter());
-      });
-      container.querySelector?.('[data-ap-next]')?.addEventListener('click', () => {
+      };
+      const onNextClick = () => {
+        if (myEpoch !== mountEpoch) return;
         const mode = bannerEl?.dataset?.apMode || 'paused';
         const customNext = completedNextAction;
         hideCheckpointBanner();
@@ -307,8 +334,9 @@
           play();
           options.onCheckpointContinue?.(tracker.getChapter());
         }
-      });
-      container.querySelector?.('[data-ap-replay]')?.addEventListener('click', () => {
+      };
+      const onReplayClick = () => {
+        if (myEpoch !== mountEpoch) return;
         const ch = tracker.getChapter();
         hideCheckpointBanner();
         if (ch) {
@@ -316,10 +344,20 @@
           seek(ch.start_s);
           play();
         }
-      });
+      };
+
+      quizBtn?.addEventListener?.('click', onQuizClick);
+      nextBtn?.addEventListener?.('click', onNextClick);
+      replayBtn?.addEventListener?.('click', onReplayClick);
 
       renderWarnings();
-      bindVideoEvents();
+      const unbindVideo = bindVideoEvents(videoEl, myEpoch);
+      cleanupDomListeners = () => {
+        unbindVideo();
+        quizBtn?.removeEventListener?.('click', onQuizClick);
+        nextBtn?.removeEventListener?.('click', onNextClick);
+        replayBtn?.removeEventListener?.('click', onReplayClick);
+      };
       renderMarkers();
     }
 
@@ -363,6 +401,12 @@
     }
 
     function destroy() {
+      mountEpoch += 1;
+      completedNextAction = null;
+      if (cleanupDomListeners) {
+        try { cleanupDomListeners(); } catch { /* ignore */ }
+        cleanupDomListeners = null;
+      }
       if (videoEl) {
         try { videoEl.pause?.(); } catch { /* ignore */ }
         try { videoEl.removeAttribute?.('src'); } catch { /* ignore */ }
@@ -459,6 +503,7 @@
     let source = null;
     let currentTimeFallback = 0;
     let completedNextAction = null;
+    let mountEpoch = 0;
 
     const timeListeners = [];
     const endListeners = [];
@@ -576,15 +621,24 @@
       }
     }
 
-    function startPoll() {
+    function startPoll(forEpoch = mountEpoch) {
+      if (forEpoch !== mountEpoch || !container) return;
       stopPoll();
-      pollTimer = setInterval(tickTime, 250);
+      pollTimer = setInterval(() => {
+        if (forEpoch !== mountEpoch || !container) {
+          stopPoll();
+          return;
+        }
+        tickTime();
+      }, 250);
     }
 
     function mount(el, src = {}) {
       destroy();
+      const myEpoch = ++mountEpoch;
       container = el;
       source = src || {};
+      if (!container) return { videoEl: null };
       const videoId = parseYouTubeId(source.video_id || source.url || source.embed_url || '');
       const iframeId = `s1-yt-frame-${Math.random().toString(36).slice(2, 8)}`;
       const embedUrl = source.embed_url || (videoId
@@ -610,15 +664,19 @@
       renderMarkers();
       if (videoId && iframeEl) {
         void ensureYouTubeApi().then(YT => {
-          if (!YT?.Player || !iframeEl || !container) return;
+          if (myEpoch !== mountEpoch || !YT?.Player || !iframeEl || !container) return;
           try {
-            ytPlayer = new YT.Player(iframeId, {
+            const createdPlayer = new YT.Player(iframeId, {
               events: {
-                onReady: () => emitState('ready'),
+                onReady: () => {
+                  if (myEpoch !== mountEpoch || ytPlayer !== createdPlayer) return;
+                  emitState('ready');
+                },
                 onStateChange: (ev) => {
+                  if (myEpoch !== mountEpoch || ytPlayer !== createdPlayer) return;
                   if (ev?.data === YT.PlayerState?.PLAYING) {
                     emitState('playing');
-                    startPoll();
+                    startPoll(myEpoch);
                   } else if (ev?.data === YT.PlayerState?.PAUSED) {
                     emitState('paused');
                     stopPoll();
@@ -629,6 +687,11 @@
                 },
               },
             });
+            if (myEpoch !== mountEpoch) {
+              try { createdPlayer?.destroy?.(); } catch { /* ignore */ }
+              return;
+            }
+            ytPlayer = createdPlayer;
           } catch { /* fallback to native iframe controls */ }
         });
       }
@@ -675,6 +738,8 @@
     }
 
     function destroy() {
+      mountEpoch += 1;
+      completedNextAction = null;
       stopPoll();
       try { ytPlayer?.destroy?.(); } catch { /* ignore */ }
       ytPlayer = null;

@@ -820,7 +820,10 @@
     };
   }
 
+  let inFlightSave = null;
+
   async function save() {
+    if (inFlightSave) return inFlightSave;
     const { values, flags } = readFormValues();
     const patch = buildPatch(values, baseline, flags);
     const statEl = overlay.querySelector('#s1-set-stat');
@@ -833,37 +836,41 @@
     saveBtn.disabled = true;
     statEl.className = 's1-muted';
     statEl.textContent = '正在保存设置…';
-    try {
-      const res = await global.fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.error) throw new Error(data.error || `保存失败 (${res.status})`);
-      applySettingsToForm(data);
-      const tProv = data.provider || 'api';
-      if (tProv !== 'api' && !modelsByBucket[providerBucket(tProv)].length) {
-        void fetchModelsIntoSelect(tProv, overlay?.querySelector?.('#s1-text-model-refresh'));
+    inFlightSave = (async () => {
+      try {
+        const res = await global.fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.error) throw new Error(data.error || `保存失败 (${res.status})`);
+        applySettingsToForm(data);
+        const tProv = data.provider || 'api';
+        if (tProv !== 'api' && !modelsByBucket[providerBucket(tProv)].length) {
+          void fetchModelsIntoSelect(tProv, overlay?.querySelector?.('#s1-text-model-refresh'));
+        }
+        const vEff = effectiveVisionKind(tProv, data.vision_provider || 'api');
+        if (vEff !== 'api' && providerBucket(vEff) !== providerBucket(tProv) && !modelsByBucket[providerBucket(vEff)].length) {
+          void fetchModelsIntoSelect(vEff, overlay?.querySelector?.('#s1-vision-model-refresh'));
+        }
+        statEl.className = 's1-status-ok';
+        statEl.textContent = `已保存（配置版本 ${data.config_revision || '最新'}），新请求立即生效。`;
+        if (typeof onSavedCallback === 'function') onSavedCallback(data);
+        if (typeof global.CustomEvent === 'function' && global.document?.dispatchEvent) {
+          global.document.dispatchEvent(new global.CustomEvent('studyone:settings-saved', { detail: data }));
+        }
+        return data;
+      } catch (err) {
+        statEl.className = 's1-status-bad';
+        statEl.textContent = '保存失败：' + (err.message || err);
+        throw err;
+      } finally {
+        saveBtn.disabled = false;
+        inFlightSave = null;
       }
-      const vEff = effectiveVisionKind(tProv, data.vision_provider || 'api');
-      if (vEff !== 'api' && providerBucket(vEff) !== providerBucket(tProv) && !modelsByBucket[providerBucket(vEff)].length) {
-        void fetchModelsIntoSelect(vEff, overlay?.querySelector?.('#s1-vision-model-refresh'));
-      }
-      statEl.className = 's1-status-ok';
-      statEl.textContent = `已保存（配置版本 ${data.config_revision || '最新'}），新请求立即生效。`;
-      if (typeof onSavedCallback === 'function') onSavedCallback(data);
-      if (typeof global.CustomEvent === 'function' && global.document?.dispatchEvent) {
-        global.document.dispatchEvent(new global.CustomEvent('studyone:settings-saved', { detail: data }));
-      }
-      return data;
-    } catch (err) {
-      statEl.className = 's1-status-bad';
-      statEl.textContent = '保存失败：' + (err.message || err);
-      throw err;
-    } finally {
-      saveBtn.disabled = false;
-    }
+    })();
+    return inFlightSave;
   }
 
   async function testChannel(channel) {
@@ -1001,6 +1008,7 @@
   }
 
   function close() {
+    onSavedCallback = null;
     if (!overlay) return;
     overlay.classList.remove('open');
     const zh = overlay.querySelector('#s1-zhihu-secret');

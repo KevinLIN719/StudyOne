@@ -8,6 +8,8 @@ const BookMode = (() => {
   const RECAP_LIMIT = 8000;
   const EVIDENCE_LIMIT = 30;
   const chapterDrafts = new Map();
+  const chapterDraftRevs = new Map();
+  const saveQueues = new Map();
 
   function cleanText(value) {
     return typeof value === 'string' ? value.replace(/\u00ad/g, '').replace(/\s+/g, ' ').trim() : '';
@@ -172,25 +174,237 @@ const BookMode = (() => {
   }
 
   function read(key) {
-    try { return JSON.parse(localStorage.getItem(key)); }
-    catch { return null; }
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeLocal(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function removeLocal(key) {
+    try {
+      if (typeof localStorage.removeItem === 'function') localStorage.removeItem(key);
+      else localStorage.setItem(key, '');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function clonePayload(srcSession) {
+    const recaps = {};
+    for (const [k, v] of Object.entries(srcSession.recaps || {})) {
+      recaps[k] = {
+        summary: v.summary || '',
+        recap: v.recap || '',
+        evidence_pages: Array.isArray(v.evidence_pages) ? [...v.evidence_pages] : [],
+        updated_at: Number(v.updated_at) || 0,
+      };
+    }
+    return {
+      mode: srcSession.mode,
+      completed: [...srcSession.completed],
+      recaps,
+    };
+  }
+
+  function usesServerSync(targetPath = state?.path) {
+    return Boolean(
+      globalThis.StudyOneWorkspace?.isBooks?.()
+      && typeof saveStore === 'function'
+      && targetPath
+    );
+  }
+
+  function getBookQueue(bookKey) {
+    let q = saveQueues.get(bookKey);
+    if (!q) {
+      q = { inFlight: null, queued: null, seq: 0, lastError: '', listeners: new Set() };
+      saveQueues.set(bookKey, q);
+    }
+    return q;
+  }
+
+  function notifyQueueListeners(q, detail) {
+    for (const fn of [...q.listeners]) {
+      try { fn(detail); } catch { /* ignore listener error */ }
+    }
+  }
+
+  function enqueueServerSave(targetSession, targetPath, payload, chapterRevs = new Map()) {
+    const bookKey = targetSession.key;
+    const draftKey = targetSession.draftKey;
+    const q = getBookQueue(bookKey);
+    q.seq += 1;
+    const seq = q.seq;
+
+    let resolveDeferred;
+    const promise = new Promise(resolve => { resolveDeferred = resolve; });
+
+    const startJob = job => {
+      let rawResult;
+      try {
+        rawResult = saveStore({ book_progress: job.payload }, job.path);
+      } catch (err) {
+        rawResult = Promise.reject(err);
+      }
+      q.inFlight = Promise.resolve(rawResult)
+        .then(
+          res => {
+            const ok = Boolean(res && typeof res === 'object' && !res.error && res.ok === true);
+            return { ok, error: ok ? '' : String(res?.error || '服务端未确认保存') };
+          },
+          err => ({ ok: false, error: String(err?.message || err || '服务端保存失败') })
+        )
+        .then(outcome => {
+          const isLatest = job.seq === q.seq && !q.queued;
+          if (outcome.ok) {
+            if (isLatest) {
+              q.lastError = '';
+              job.session.hasPendingSync = false;
+              job.session.dirtyChapters.clear();
+              removeLocal(job.draftKey);
+            }
+            if (session === job.session) {
+              for (const [ck, rev] of job.chapterRevs.entries()) {
+                if ((chapterDraftRevs.get(ck) || 0) <= rev) {
+                  chapterDrafts.delete(ck);
+                }
+              }
+            }
+          } else if (isLatest) {
+            q.lastError = outcome.error;
+            job.session.hasPendingSync = true;
+            writeLocal(job.draftKey, {
+              payload: job.payload,
+              dirty_chapters: [...job.session.dirtyChapters],
+              error: outcome.error,
+              updated_at: Date.now(),
+            });
+          }
+          for (const resolve of job.deferreds) {
+            resolve({ ok: outcome.ok, error: outcome.error, seq: job.seq });
+          }
+          notifyQueueListeners(q, {
+            ok: outcome.ok,
+            error: q.lastError,
+            pending: Boolean(q.queued),
+          });
+          if (q.queued) {
+            const nextJob = q.queued;
+            q.queued = null;
+            startJob(nextJob);
+          } else {
+            q.inFlight = null;
+          }
+        });
+    };
+
+    if (q.inFlight) {
+      if (q.queued) {
+        q.queued.seq = seq;
+        q.queued.path = targetPath;
+        q.queued.session = targetSession;
+        q.queued.payload = payload;
+        q.queued.chapterRevs = new Map(chapterRevs);
+        q.queued.deferreds.push(resolveDeferred);
+      } else {
+        q.queued = {
+          seq,
+          session: targetSession,
+          path: targetPath,
+          draftKey,
+          payload,
+          chapterRevs: new Map(chapterRevs),
+          deferreds: [resolveDeferred],
+        };
+      }
+    } else {
+      startJob({
+        seq,
+        session: targetSession,
+        path: targetPath,
+        draftKey,
+        payload,
+        chapterRevs: new Map(chapterRevs),
+        deferreds: [resolveDeferred],
+      });
+    }
+
+    return promise;
+  }
+
+  function persistProgress(chapterKeys = []) {
+    if (!session) return { localOk: false, serverSync: false, promise: Promise.resolve({ ok: false, error: '未初始化会话' }) };
+    const payload = clonePayload(session);
+    const localOk = writeLocal(session.key, payload);
+    const targetPath = session.path || state?.path || '';
+    if (!usesServerSync(targetPath)) {
+      for (const ck of chapterKeys) chapterDrafts.delete(ck);
+      return { localOk, serverSync: false, promise: Promise.resolve({ ok: localOk, error: localOk ? '' : '浏览器无法保存进度' }) };
+    }
+
+    for (const ck of chapterKeys) session.dirtyChapters.add(ck);
+    session.hasPendingSync = true;
+    writeLocal(session.draftKey, {
+      payload,
+      dirty_chapters: [...session.dirtyChapters],
+      updated_at: Date.now(),
+    });
+    const revs = new Map();
+    for (const ck of chapterKeys) {
+      const draft = chapterDrafts.get(ck);
+      const saved = payload.recaps[ck];
+      if (draft && saved && draft.summary === saved.summary && draft.recap === saved.recap
+          && JSON.stringify(draft.evidence_pages) === JSON.stringify(saved.evidence_pages)) {
+        revs.set(ck, chapterDraftRevs.get(ck) || 0);
+      }
+    }
+    const promise = enqueueServerSave(session, targetPath, payload, revs);
+    return { localOk, serverSync: true, promise };
   }
 
   function save() {
-    const payload = {
-      mode: session.mode,
-      completed: [...session.completed],
-      recaps: session.recaps || {},
-    };
-    let ok = false;
-    try {
-      localStorage.setItem(session.key, JSON.stringify(payload));
-      ok = true;
-    } catch { ok = false; }
-    if (globalThis.StudyOneWorkspace?.isBooks?.() && typeof saveStore === 'function' && state?.path) {
-      void saveStore({ book_progress: payload }, state.path);
+    return persistProgress().localOk;
+  }
+
+  function retrySave() {
+    if (!session) return Promise.resolve({ ok: false, error: '当前没有打开的书籍会话' });
+    const keys = [...session.dirtyChapters];
+    for (const [ck, draft] of chapterDrafts.entries()) {
+      const errors = validateChapterRecap(draft);
+      if (!errors.length) {
+        session.recaps = session.recaps || {};
+        const prev = session.recaps[ck] || { summary: '', recap: '', evidence_pages: [], updated_at: 0 };
+        const pages = Array.isArray(draft.evidence_pages)
+          ? [...new Set(draft.evidence_pages.map(Number).filter(n => Number.isInteger(n) && n > 0))].sort((a, b) => a - b)
+          : prev.evidence_pages;
+        session.recaps[ck] = {
+          summary: typeof draft.summary === 'string' ? draft.summary.slice(0, SUMMARY_LIMIT) : prev.summary,
+          recap: typeof draft.recap === 'string' ? draft.recap.slice(0, RECAP_LIMIT) : prev.recap,
+          evidence_pages: pages.length ? pages.slice(0, EVIDENCE_LIMIT) : prev.evidence_pages,
+          updated_at: prev.updated_at || Date.now(),
+        };
+        if (!keys.includes(ck)) keys.push(ck);
+      }
     }
-    return ok;
+    return persistProgress(keys).promise;
+  }
+
+  function hasUnsavedDraft(node) {
+    if (!session) return false;
+    if (node) return chapterDrafts.has(chapterKey(node));
+    return Boolean(session.hasPendingSync || chapterDrafts.size > 0);
   }
 
   function active() { return session?.mode === 'book'; }
@@ -207,6 +421,7 @@ const BookMode = (() => {
   function reset() {
     session = undefined;
     chapterDrafts.clear();
+    chapterDraftRevs.clear();
     applyMode();
     view?.overview.replaceChildren();
     view?.route.replaceChildren();
@@ -233,16 +448,46 @@ const BookMode = (() => {
   function prepare(path, parse = {}, persisted = null) {
     const ws = globalThis.StudyOneWorkspace;
     const key = ws ? ws.storageKey('book', state.sha || path) : `paperprism-book:${state.sha || path}`;
-    const stored = persisted && typeof persisted === 'object' ? persisted : read(key);
+    const draftKey = `${key}:draft`;
+    const pending = read(draftKey);
+    const hasPending = Boolean(pending && pending.payload && typeof pending.payload === 'object');
+    const stored = hasPending
+      ? pending.payload
+      : (persisted && typeof persisted === 'object' ? persisted : read(key));
     const scanned = Boolean(parse.ocr_book || parse.reading_mode === 'scan');
     const forceBook = Boolean(ws?.isBooks?.());
     const forceLiterature = Boolean(ws && ws.workspace === 'literature');
+    const recaps = sanitizeRecaps(stored?.recaps);
+    const dirtyList = hasPending && Array.isArray(pending.dirty_chapters)
+      ? pending.dirty_chapters.filter(k => typeof k === 'string')
+      : [];
+    chapterDrafts.clear();
+    chapterDraftRevs.clear();
+    if (hasPending) {
+      const candidateKeys = dirtyList.length ? dirtyList : Object.keys(recaps);
+      for (const ck of candidateKeys) {
+        if (recaps[ck]) {
+          chapterDrafts.set(ck, {
+            summary: recaps[ck].summary,
+            recap: recaps[ck].recap,
+            evidence_pages: [...(recaps[ck].evidence_pages || [])],
+          });
+        }
+      }
+    }
     session = {
-      key, parse, scan: scanned, ready: false,
+      key,
+      draftKey,
+      path: path || state?.path || '',
+      parse,
+      scan: scanned,
+      ready: false,
+      hasPendingSync: hasPending,
+      dirtyChapters: new Set(dirtyList),
       mode: forceLiterature ? 'standard' : (['book', 'standard'].includes(stored?.mode) ? stored.mode :
         (forceBook || scanned || parse.reading_mode === 'book' || detectedBook(parse.book_outline) ? 'book' : 'standard')),
       completed: new Set(Array.isArray(stored?.completed) ? stored.completed.filter(id => typeof id === 'string') : []),
-      recaps: sanitizeRecaps(stored?.recaps),
+      recaps,
     };
     applyMode();
   }
@@ -384,22 +629,34 @@ const BookMode = (() => {
     return errors;
   }
 
+  function bumpChapterDraft(key, draft) {
+    chapterDraftRevs.set(key, (chapterDraftRevs.get(key) || 0) + 1);
+    chapterDrafts.set(key, draft);
+  }
+
   function saveChapterRecap(node, update) {
     const key = chapterKey(node);
     const prev = getChapterRecap(node);
     const pages = Array.isArray(update.evidence_pages)
       ? [...new Set(update.evidence_pages.map(Number).filter(n => Number.isInteger(n) && n > 0))].sort((a, b) => a - b)
       : prev.evidence_pages;
-    session.recaps = session.recaps || {};
-    session.recaps[key] = {
+    const nextEntry = {
       summary: typeof update.summary === 'string' ? update.summary.slice(0, SUMMARY_LIMIT) : prev.summary,
       recap: typeof update.recap === 'string' ? update.recap.slice(0, RECAP_LIMIT) : prev.recap,
       evidence_pages: pages.length ? pages.slice(0, EVIDENCE_LIMIT) : [node.page],
       updated_at: Date.now(),
     };
-    const ok = save();
-    if (ok) chapterDrafts.delete(key);
-    return ok;
+    session.recaps = session.recaps || {};
+    session.recaps[key] = nextEntry;
+    if (!chapterDrafts.has(key)) {
+      bumpChapterDraft(key, {
+        summary: nextEntry.summary,
+        recap: nextEntry.recap,
+        evidence_pages: [...nextEntry.evidence_pages],
+      });
+    }
+    const res = persistProgress([key]);
+    return res.serverSync ? res.promise : res.localOk;
   }
 
   function renderChapterRecap(node) {
@@ -410,6 +667,7 @@ const BookMode = (() => {
     const data = draftData || savedData;
     const startP = node.page;
     const endP = chapterEndPage(node);
+    const q = session ? getBookQueue(session.key) : null;
 
     // Auto-discover evidence pages from notes/entries within this chapter range
     const discovered = new Set(data.evidence_pages && data.evidence_pages.length ? data.evidence_pages : [startP]);
@@ -421,14 +679,17 @@ const BookMode = (() => {
 
     const head = element('div', '', 'book-recap-head');
     head.append(element('strong', '本章小结与复述'));
-    const stat = element('small', draftData ? '未保存草稿（跨章已保留）' : (savedData.updated_at ? '已保存' : ''), 'book-save-status');
+    const initialStatus = session?.hasPendingSync && draftData
+      ? (q?.lastError ? `保存失败：${q.lastError}（本地草稿已保留）` : '未保存草稿（跨章已保留）')
+      : (draftData ? '未保存草稿（跨章已保留）' : (savedData.updated_at ? '已保存' : ''));
+    const stat = element('small', initialStatus, 'book-save-status');
     stat.setAttribute('role', 'status');
     head.append(stat);
     box.append(head);
 
     const evRow = element('div', '', 'book-recap-evidence');
     function syncDraft(customStatus) {
-      chapterDrafts.set(key, {
+      bumpChapterDraft(key, {
         summary: sumInput.value,
         recap: recapInput.value,
         evidence_pages: [...evidencePages],
@@ -509,33 +770,72 @@ const BookMode = (() => {
     const actions = element('div', '', 'book-recap-actions');
     const saveBtn = element('button', '保存本章小结', 'book-jump');
     saveBtn.type = 'button';
-    saveBtn.onclick = () => {
-      const payload = { summary: sumInput.value, recap: recapInput.value, evidence_pages: evidencePages };
-      const errors = validateChapterRecap(payload);
-      if (errors.length) {
-        syncDraft(`未保存：${errors.join('；')}，请精简后再保存`);
-        return;
-      }
-      const ok = saveChapterRecap(node, payload);
-      stat.textContent = ok ? '✓ 本章小结与证据页已保存' : '保存失败';
-    };
 
     const doneBtn = element('button', completed(node) ? '✓ 已完成本章' : '保存并完成本章', 'book-jump book-recap-done');
     doneBtn.type = 'button';
-    doneBtn.onclick = () => {
+
+    const retryBtn = element('button', '重试保存', 'book-jump book-recap-retry');
+    retryBtn.type = 'button';
+    retryBtn.hidden = !(session?.hasPendingSync && (q?.lastError || draftData));
+
+    async function runRecapSave(markCompleted) {
       const payload = { summary: sumInput.value, recap: recapInput.value, evidence_pages: evidencePages };
       const errors = validateChapterRecap(payload);
       if (errors.length) {
         syncDraft(`未保存：${errors.join('；')}，请精简后再保存`);
         return;
       }
-      session.completed.add(chapterKey(node));
-      const ok = saveChapterRecap(node, payload);
-      doneBtn.textContent = '✓ 已完成本章';
-      stat.textContent = ok ? '✓ 已保存并标记本章完成' : '保存失败';
-      if (view?.progressLabel) updateRouteProgress(node);
+      bumpChapterDraft(key, {
+        summary: payload.summary,
+        recap: payload.recap,
+        evidence_pages: [...evidencePages],
+      });
+      if (markCompleted) {
+        session.completed.add(key);
+        if (view?.progressLabel) updateRouteProgress(node);
+      }
+      const usesServer = usesServerSync(session?.path || state?.path);
+      if (!usesServer) {
+        const ok = Boolean(saveChapterRecap(node, payload));
+        if (markCompleted && ok) doneBtn.textContent = '✓ 已完成本章';
+        retryBtn.hidden = ok;
+        stat.textContent = ok
+          ? (markCompleted ? '✓ 已保存并标记本章完成' : '✓ 本章小结与证据页已保存')
+          : '保存失败：浏览器无法写入本地存储';
+        return;
+      }
+      stat.textContent = '正在同步到书库…';
+      retryBtn.hidden = true;
+      const outcome = await saveChapterRecap(node, payload);
+      if (outcome?.ok) {
+        if (markCompleted) doneBtn.textContent = '✓ 已完成本章';
+        retryBtn.hidden = true;
+        stat.textContent = markCompleted ? '✓ 已保存并标记本章完成' : '✓ 本章小结与证据页已保存';
+      } else {
+        retryBtn.hidden = false;
+        const reason = outcome?.error || '服务端未确认写入';
+        stat.textContent = `保存失败：${reason}（本地草稿已保留，可点击重试）`;
+      }
+    }
+
+    saveBtn.onclick = () => { void runRecapSave(false); };
+    doneBtn.onclick = () => { void runRecapSave(true); };
+    retryBtn.onclick = async () => {
+      stat.textContent = '正在重试保存…';
+      retryBtn.disabled = true;
+      const outcome = await retrySave();
+      retryBtn.disabled = false;
+      if (outcome?.ok) {
+        if (completed(node)) doneBtn.textContent = '✓ 已完成本章';
+        retryBtn.hidden = true;
+        stat.textContent = '✓ 重试成功，本章进度已同步';
+      } else {
+        retryBtn.hidden = false;
+        stat.textContent = `重试失败：${outcome?.error || '服务端未确认写入'}（本地草稿已保留）`;
+      }
     };
-    actions.append(saveBtn, doneBtn);
+
+    actions.append(saveBtn, doneBtn, retryBtn);
     box.append(actions);
     return box;
   }
@@ -587,16 +887,46 @@ const BookMode = (() => {
           const choice = element('label', '已完成', 'book-complete');
           const status = element('small', '', 'book-save-status');
           status.setAttribute('role', 'status');
-          input.onchange = () => {
+          const tocRetry = element('button', '重试保存', 'book-jump book-toc-retry');
+          tocRetry.type = 'button';
+          tocRetry.hidden = true;
+          tocRetry.onclick = async () => {
+            status.textContent = '正在重试…';
+            tocRetry.disabled = true;
+            const outcome = await retrySave();
+            tocRetry.disabled = false;
+            if (outcome?.ok) {
+              status.textContent = '';
+              tocRetry.hidden = true;
+            } else {
+              status.textContent = `保存失败：${outcome?.error || '服务端未确认'}（草稿已保留）`;
+              tocRetry.hidden = false;
+            }
+          };
+          input.onchange = async () => {
             const key = chapterKey(node);
             if (input.checked) session.completed.add(key);
             else session.completed.delete(key);
-            status.textContent = save() ? '' : '浏览器无法保存进度';
             updateRouteProgress(view.currentChapter);
+            const res = persistProgress();
+            if (!res.serverSync) {
+              status.textContent = res.localOk ? '' : '浏览器无法保存进度';
+              return;
+            }
+            status.textContent = '保存中…';
+            tocRetry.hidden = true;
+            const outcome = await res.promise;
+            if (outcome?.ok) {
+              status.textContent = '';
+              tocRetry.hidden = true;
+            } else {
+              status.textContent = `保存失败：${outcome?.error || '服务端未确认'}（草稿已保留）`;
+              tocRetry.hidden = false;
+            }
           };
           choice.prepend(input);
           row.append(choice);
-          item.append(status);
+          item.append(status, tocRetry);
         }
         toc.append(item);
       }
@@ -767,7 +1097,19 @@ const BookMode = (() => {
     showCatalog(opening.catalog, doc.numPages);
   }
 
-  return { init, prepare, active, scan, render, reset, pageChanged, getChapterRecap, saveChapterRecap };
+  return {
+    init,
+    prepare,
+    active,
+    scan,
+    render,
+    reset,
+    pageChanged,
+    getChapterRecap,
+    saveChapterRecap,
+    retrySave,
+    hasUnsavedDraft,
+  };
 })();
 
 globalThis.BookMode = BookMode;

@@ -21,7 +21,7 @@ QUOTA = 5 * 1024**3
 SUFFIXES = {"pdf": {".pdf"}, "transcript": {".md", ".txt"},
             "video": {".mp4", ".mov", ".mkv", ".webm"}}
 PUBLIC_ASSET = ("asset_id", "track_id", "kind", "source_type", "display_name", "size_bytes",
-                "asset_version", "duration_s", "video_codec", "audio_codec", "browser_playable",
+                "asset_version", "page_count", "duration_s", "video_codec", "audio_codec", "browser_playable",
                 "youtube", "status", "created_at")
 _RESERVED_BYTES = {}
 _UPLOAD_PREFIX = ".m1a-upload-"
@@ -448,6 +448,7 @@ class CourseTrack:
                     with pymupdf.open(temporary, filetype="pdf") as doc:
                         if doc.needs_pass or not doc.page_count or doc.is_repaired:
                             raise ValueError("invalid PDF")
+                        row["page_count"] = int(doc.page_count)
                 except (ValueError, RuntimeError):
                     raise CourseError("PDF 损坏或需要密码") from None
             if kind == "video":
@@ -504,6 +505,47 @@ class CourseTrack:
                         atomic_json(self.state / "assets.json", {**rows, aid: row})
                         raise
         return {"deleted": True, "asset_id": aid}
+
+    def ensure_pdf_page_count(self, aid):
+        row = self.asset(aid, "pdf")
+        if isinstance(row.get("page_count"), int) and row["page_count"] > 0:
+            return row["page_count"]
+        import pymupdf
+        try:
+            with self.resolve_track_asset(aid, "pdf") as (_, file):
+                with pymupdf.open(file.name, filetype="pdf") as pdf:
+                    count = int(pdf.page_count)
+        except Exception:
+            return None
+        with LOCK:
+            rows = self.assets()
+            if aid in rows:
+                rows[aid]["page_count"] = count
+                atomic_json(self.state / "assets.json", rows)
+        return count
+
+    def public_assets(self):
+        items = list(self.assets().values())
+        out = []
+        for row in items:
+            if row.get("kind") == "pdf" and not (isinstance(row.get("page_count"), int) and row["page_count"] > 0):
+                count = self.ensure_pdf_page_count(row["asset_id"])
+                if count:
+                    row = {**row, "page_count": count}
+            out.append(public_asset(row))
+        return out
+
+    def rename_asset(self, aid, display_name):
+        name = text_field(display_name, 240, required=True)
+        if re.search(r"[/\\:\x00-\x1f]", name):
+            raise CourseError("资产显示名无效")
+        with LOCK:
+            rows = self.assets()
+            if aid not in rows:
+                raise CourseError("课程资产不存在", 404, "asset_missing")
+            rows[aid]["display_name"] = name
+            atomic_json(self.state / "assets.json", rows)
+            return public_asset(rows[aid])
 
     def page(self, aid, page, output, dpi):
         import pymupdf

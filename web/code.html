@@ -1,14 +1,15 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-space="code">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>StudyOne · 课程与知识学习 (Tutor)</title>
+  <link rel="stylesheet" href="/tokens.css">
   <link rel="stylesheet" href="/studyone-shell.css">
   <link rel="stylesheet" href="/settings-center.css">
   <link rel="stylesheet" href="/studyone-code.css">
 </head>
-<body>
+<body data-space="code">
   <div id="s1-shell-root"></div>
 
   <main class="s1-code-grid" id="s1-code-root">
@@ -35,6 +36,11 @@
         </div>
 
         <div class="s1-sidebar-foot">
+          <details class="s1-compact-drawer" id="s1-resume-drawer" hidden>
+            <summary class="s1-stepper-head"><strong>未完成的讲次 <span id="s1-resume-count"></span></strong></summary>
+            <ul class="s1-resume-list" id="s1-resume-list"></ul>
+            <p class="s1-muted" id="s1-resume-hint" hidden></p>
+          </details>
           <div id="s1-skill-tree-sidebar" class="s1-skill-sidebar"></div>
 
           <div class="s1-session-list" id="s1-session-list"></div>
@@ -48,15 +54,21 @@
             <button type="button" class="s1-btn s1-btn-outline s1-btn-sm" id="s1-legacy-browser-import">复制到当前会话</button>
           </div>
 
-          <p class="s1-muted s1-inline-status" id="s1-code-status" role="status"></p>
+          <div class="s1-status-row">
+            <p class="s1-muted s1-inline-status" id="s1-code-status" role="status"></p>
+            <button type="button" class="s1-btn s1-btn-outline s1-btn-sm" id="s1-sidebar-retry-btn" hidden>重新加载目录</button>
+          </div>
         </div>
       </div>
     </aside>
 
     <section class="s1-panel s1-panel-mid" aria-label="本轮任务与证据对照">
       <div class="s1-main-empty" id="s1-main-empty" hidden>
-        <p class="s1-main-empty-copy">还没有课程。导入第一节课的录像、逐字稿或课件</p>
-        <button type="button" class="s1-btn s1-btn-primary" id="s1-main-empty-ingest-btn">导入课程</button>
+        <p class="s1-main-empty-copy" id="s1-main-empty-copy">还没有课程。导入第一节课的录像、逐字稿或课件</p>
+        <div class="s1-main-empty-actions">
+          <button type="button" class="s1-btn s1-btn-outline" id="s1-catalog-retry-btn" hidden>重新加载目录</button>
+          <button type="button" class="s1-btn s1-btn-primary" id="s1-main-empty-ingest-btn">导入课程</button>
+        </div>
       </div>
 
       <div class="s1-course-card" id="s1-course-card">

@@ -963,6 +963,7 @@ def course_index(track):
             cid = f"track/{track.track_id}/{node_id}"
             meta = {key: data[key] for key in ("video_asset_id", "pdf_asset_id", "pairing_status",
                                                 "pass_b_status", "verify_points", "exam_notice")}
+            meta["pdf_asset_ids"] = data.get("pdf_asset_ids") or ([data["pdf_asset_id"]] if data.get("pdf_asset_id") else [])
             courses[cid] = dict(title=node["title"], node_id=node_id, steps=node["steps"], sources=[],
                                 fields={"本课目标": node["summary"]}, default_step_index=0,
                                 preset="course", video_span=node["video_span"], **meta)
@@ -1024,7 +1025,9 @@ def _course_snapshot(track, course_id):
             "published_version": version, "lec_id": selected["lec_id"], "title": node["title"],
             "summary": node["summary"], "steps": node["steps"], "exercises": node["exercises"],
             "allowed_evidence_ids": sorted(refs), "revealed_exercises": [],
-            "pdf_asset_id": data["pdf_asset_id"], "video_asset_id": data["video_asset_id"],
+            "pdf_asset_id": data["pdf_asset_id"],
+            "pdf_asset_ids": data.get("pdf_asset_ids") or ([data["pdf_asset_id"]] if data.get("pdf_asset_id") else []),
+            "video_asset_id": data["video_asset_id"],
         }
 
 

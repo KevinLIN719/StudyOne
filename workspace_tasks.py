@@ -87,7 +87,8 @@ class TaskHistory:
 
 
 class TaskPool:
-    def __init__(self, workspace_root, *, queued=8, running=1, capacity=2):
+    def __init__(self, workspace_root, *, queued=8, running=1, capacity=2, recover=True):
+        # recover=False is a metadata snapshot for read-only summary requests.
         self.root = workspace_root
         self.queue_limit = queued
         self.running_limit = running
@@ -110,19 +111,26 @@ class TaskPool:
                     if isinstance(error, OSError):
                         self._diagnose(path, error)
                     else:
-                        self._quarantine(path, error)
+                        if recover:
+                            self._quarantine(path, error)
+                        else:
+                            self._diagnose(path, error)
                     continue
                 try:
                     if row["task_id"] in self.tasks:
                         raise ValueError("duplicate task ID")
                 except ValueError as error:
-                    self._quarantine(path, error)
+                    if recover:
+                        self._quarantine(path, error)
+                    else:
+                        self._diagnose(path, error)
                     continue
                 if row["status"] in ACTIVE_STATUSES:
                     row["status"] = "interrupted"
                     row["updated_at"] = time.time()
                     try:
-                        atomic_json(WorkspaceContext.isolated(path), row)
+                        if recover:
+                            atomic_json(WorkspaceContext.isolated(path), row)
                     except (OSError, ValueError) as error:
                         # Recovery is still valid in memory if the disk is read-only.
                         self._diagnose(path, error)

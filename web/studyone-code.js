@@ -226,6 +226,8 @@
       draftFailure: null,
       activeRun: null,
       assetEpochs: new Map(),
+      catalogLoadError: '',
+      interactionsBound: false,
     };
 
     const $ = id => doc.getElementById(id);
@@ -261,7 +263,73 @@
         $('s1-answer')?.focus?.();
       },
     }) || null;
+    let resumeEpoch = 0;
+    let ingestBusy = false;
+    function resumeHref(row) {
+      if (!row || !['failed','interrupted','cancelled','draft_ready'].includes(row.status)
+          || !/^[a-zA-Z0-9_-]+$/.test(row.track_id) || !/^[a-zA-Z0-9_-]+$/.test(row.lec_id)
+          || typeof row.href !== 'string' || !row.href.startsWith('/learn?') || /[\\\s]/.test(row.href)) return '';
+      const params = new URLSearchParams(row.href.slice(7));
+      return params.get('track') === row.track_id && params.get('lecture') === row.lec_id ? row.href : '';
+    }
+    async function refreshResumeQueue() {
+      const drawer = $('s1-resume-drawer');
+      if (!drawer) return;
+      const seq = ++resumeEpoch;
+      if (ingestBusy) { drawer.hidden = true; return; }
+      const list = $('s1-resume-list'), hint = $('s1-resume-hint');
+      try {
+        const data = await apiJson('/api/workspaces/code/resume-queue');
+        if (seq !== resumeEpoch || ingestBusy) return;
+        if (!Array.isArray(data.items)) throw new Error('Invalid queue');
+        const rows = data.items.filter(resumeHref);
+        const ordered = [...rows.filter(r => r.status === 'draft_ready'), ...rows.filter(r => r.status !== 'draft_ready')];
+        const errors = Array.isArray(data.errors) ? data.errors.length : 0;
+        drawer.hidden = !rows.length && !errors;
+        $('s1-resume-count').textContent = String(rows.length);
+        list.innerHTML = '';
+        const el = (tag, text, cls) => { const node = doc.createElement(tag); node.textContent = text || ''; if (cls) node.className = cls; return node; };
+        for (const row of ordered) {
+          const li = el('li', '', 's1-resume-item'); li.dataset.status = row.status;
+          const node = row.track_id === state.currentTrack ? (state.skillGraph?.nodes || []).find(n => n.lec_id === row.lec_id) : null;
+          const name = node?.title || `未命名讲次 · ${row.lec_id}`;
+          const nameEl = el('span', name, 's1-resume-name'); nameEl.title = name;
+          li.append(nameEl);
+          const status = {failed:'失败',interrupted:'已中断',cancelled:'已取消',draft_ready:'草稿待发布'}[row.status];
+          const stage = {prepare:'准备材料',transcribe:'转写',pass_a:'分析',pass_b:'分析',pass_c_outline:'生成提纲',pass_c_exercises:'生成练习',complete:'完成'}[row.stage];
+          li.append(el('span', status + (stage ? ' · ' + stage : ''), 's1-resume-state'));
+          if (row.error_summary) {
+            const error = el('span', row.error_summary, 's1-resume-hint'); error.title = row.error_summary;
+            li.append(error);
+          }
+          if (name.length > 20 || (row.error_summary || '').length > 28) {
+            const details = el('details', '', 's1-resume-details');
+            details.append(el('summary', '查看完整信息'));
+            const content = el('div', '', 's1-resume-full'); content.tabIndex = 0;
+            content.setAttribute('role', 'region'); content.setAttribute('aria-label', '讲次完整信息');
+            content.append(el('p', name));
+            if (row.error_summary) content.append(el('p', row.error_summary));
+            details.append(content); li.append(details);
+          }
+          const link = el('a', row.status === 'draft_ready' ? '检查并发布' : '续办', 's1-btn s1-btn-outline s1-btn-sm s1-resume-action');
+          link.href = resumeHref(row); li.append(link); list.append(li);
+        }
+        hint.hidden = !errors; hint.textContent = errors ? `有 ${errors} 个讲次的记录无法读取` : '';
+      } catch {
+        if (seq !== resumeEpoch || ingestBusy) return;
+        drawer.hidden = false; list.innerHTML = ''; $('s1-resume-count').textContent = '';
+        hint.hidden = false; hint.textContent = '续办清单暂时无法读取，重新展开可重试。';
+      }
+    }
+    function onIngestQueueState({visible, active}) {
+      const busy = visible || active;
+      if (busy === ingestBusy) return;
+      ingestBusy = busy;
+      if (busy) { resumeEpoch++; const drawer = $('s1-resume-drawer'); if (drawer) drawer.hidden = true; }
+      else void refreshResumeQueue();
+    }
     const ingestModal = global.StudyOneCourseIngest?.createModalController?.(doc, {
+      onQueueState: onIngestQueueState,
       onTracksChanged: nextTracks => {
         state.tracks = Array.isArray(nextTracks) ? nextTracks : state.tracks;
         renderTrackSelect();
@@ -508,12 +576,34 @@
       }
     }
 
+    function syncCatalogErrorUi() {
+      const hasCourses = Object.keys(state.courses || {}).length > 0;
+      const sidebarRetry = $('s1-sidebar-retry-btn');
+      if (sidebarRetry) {
+        sidebarRetry.hidden = !(hasCourses && state.catalogLoadError);
+      }
+      const emptyRetry = $('s1-catalog-retry-btn');
+      if (emptyRetry) {
+        emptyRetry.hidden = hasCourses || !state.catalogLoadError;
+      }
+    }
+
     function syncEmptyCourseState() {
       const hasCourses = Object.keys(state.courses || {}).length > 0;
       const emptyBox = $('s1-main-empty');
+      const copyEl = $('s1-main-empty-copy');
       const cardEl = $('s1-course-card');
       if (emptyBox) emptyBox.hidden = hasCourses;
       if (cardEl) cardEl.hidden = !hasCourses;
+      if (copyEl) {
+        copyEl.textContent = (!hasCourses && state.catalogLoadError)
+          ? `课程目录加载失败：${state.catalogLoadError}。请重试或直接导入课程。`
+          : '还没有课程。导入第一节课的录像、逐字稿或课件';
+        copyEl.className = (!hasCourses && state.catalogLoadError)
+          ? 's1-main-empty-copy s1-status-bad'
+          : 's1-main-empty-copy';
+      }
+      syncCatalogErrorUi();
       if (!hasCourses) {
         const mediaEl = $('s1-media-stage');
         const srcEl = $('s1-source-stage');
@@ -688,9 +778,8 @@
       }
     }
 
-    async function openIngestModal(lectureId = '') {
-      if (!ingestModal) return;
-      const ctx = navigationContext();
+    async function openIngestModal(lectureId = '', ctx = navigationContext()) {
+      if (!ingestModal || !isCurrent(ctx)) return;
       await loadTracks();
       if (!isCurrent(ctx)) return;
       await ingestModal.open({ tracks: state.tracks, trackId: ctx.track, lectureId });
@@ -748,7 +837,8 @@
       const lecId = session.lec_id || (state.skillGraph?.nodes || []).find(n => n.course_id === state.currentCourse)?.lec_id || '';
       const pubVer = session.published_version || (state.skillGraph?.nodes || []).find(n => n.course_id === state.currentCourse)?.published_version || '';
       const cached = state.trackAssets.get(ctx.track);
-      const needsAssets = !cached || (course.video_asset_id && !cached.some(a => a.asset_id === course.video_asset_id));
+      const neededIds = [course.video_asset_id, course.pdf_asset_id, ...(course.pdf_asset_ids || [])].filter(Boolean);
+      const needsAssets = !cached || neededIds.some(id => !cached.some(a => a.asset_id === id));
       const [fw, assets] = await Promise.all([
         loadLectureFramework(ctx.track, lecId, pubVer),
         needsAssets ? loadTrackAssetsMeta(ctx.track) : Promise.resolve(cached),
@@ -757,12 +847,14 @@
       const videoAsset = course.video_asset_id
         ? (assets || []).find(a => a.asset_id === course.video_asset_id) || null
         : null;
+      const pdfAssets = (assets || []).filter(a => a.kind === 'pdf');
       mediaStage.render(container, {
         trackId: ctx.track,
         course,
         session,
         framework: fw,
         videoAsset,
+        pdfAssets,
         slidesHost: $('s1-slides-panel'),
         externalRightTabs: true,
         activeExerciseId: state.activeExerciseId,
@@ -935,9 +1027,22 @@
       state.courses = {};
       state.skillGraph = null;
       state.currentCourse = '';
+      state.catalogLoadError = '';
       setStatus('s1-chat-stat', '');
       renderTrackSelect();
-      await refreshCoursesMeta(ctx);
+      try {
+        await refreshCoursesMeta(ctx);
+      } catch (err) {
+        if (!isCurrent(ctx)) return null;
+        state.catalogLoadError = err.message || String(err);
+        populateCourseSelect();
+        renderCourseRoadmap();
+        renderSkillSidebar();
+        setLayoutMode(isCourseTrack() ? 'video' : 'code');
+        syncEmptyCourseState();
+        setStatus('s1-code-status', '课程目录加载失败：' + state.catalogLoadError, 's1-status-bad');
+        return null;
+      }
       if (!isCurrent(ctx)) return null;
       populateCourseSelect();
       renderCourseRoadmap();
@@ -965,7 +1070,15 @@
       const node = (state.skillGraph?.nodes || []).find(n => n.id === nodeId);
       const cid = node?.course_id || (nodeId === 'D1' ? 'D1/main' : `node/${nodeId}`);
       if (!state.courses[cid]) {
-        await refreshCoursesMeta();
+        try {
+          await refreshCoursesMeta(ctx);
+        } catch (err) {
+          if (!isCurrent(ctx)) return;
+          state.catalogLoadError = err.message || String(err);
+          syncCatalogErrorUi();
+          setStatus('s1-code-status', '课程目录刷新失败：' + state.catalogLoadError, 's1-status-bad');
+          return;
+        }
         if (!isCurrent(ctx)) return;
         populateCourseSelect();
       }
@@ -2044,47 +2157,52 @@
       state.learning = catalog.learning || {};
       state.skillGraph = catalog.skill_graph || state.skillGraph;
       state.configRevision = catalog.config_revision || '';
+      state.catalogLoadError = '';
+      syncCatalogErrorUi();
       return catalog;
     }
 
-    async function init() {
+    function bindInteractions() {
+      if (state.interactionsBound) return;
+      state.interactionsBound = true;
+
+      const supportsSavedEvent = Boolean(
+        doc
+        && doc === global.document
+        && typeof global.CustomEvent === 'function'
+        && typeof doc.addEventListener === 'function'
+      );
       const headerHost = $('s1-shell-root');
       if (headerHost && global.StudyOneShell?.mountHeader) {
         global.StudyOneShell.mountHeader(headerHost, {
           current: 'code',
-          onOpenSettings: () => global.StudyOneSettings?.open({
-            onSaved: info => {
-              if (info?.config_revision) state.configRevision = info.config_revision;
-            },
-          }),
+          onOpenSettings: () => global.StudyOneSettings?.open(
+            supportsSavedEvent
+              ? {}
+              : {
+                  onSaved: info => {
+                    if (info?.config_revision) state.configRevision = info.config_revision;
+                  },
+                }
+          ),
         });
       }
-      doc.addEventListener('studyone:settings-saved', evt => {
+      doc.addEventListener?.('studyone:settings-saved', evt => {
         if (evt.detail?.config_revision) state.configRevision = evt.detail.config_revision;
       });
 
-      const params = new URLSearchParams(global.location?.search || '');
-      const initialTrack = params.get('track') || 'studyone-code';
-      state.currentTrack = initialTrack;
-      await loadTracks();
-      const catalog = await refreshCoursesMeta();
-      renderLearningDocs();
-      populateCourseSelect();
-      renderCourseRoadmap();
-      renderSkillSidebar();
-      setLayoutMode(isCourseTrack() ? 'video' : 'code');
-
+      $('s1-resume-drawer')?.addEventListener('toggle', () => { if ($('s1-resume-drawer').open) void refreshResumeQueue(); });
       $('s1-track-select')?.addEventListener('change', e => void switchTrack(e.target.value));
       $('s1-open-ingest-btn')?.addEventListener('click', () => void openIngestModal());
       $('s1-main-empty-ingest-btn')?.addEventListener('click', () => void openIngestModal());
+      $('s1-catalog-retry-btn')?.addEventListener('click', () => void retryCatalogLoad({ applyDeepLink: true }));
+      $('s1-sidebar-retry-btn')?.addEventListener('click', () => void retryCatalogLoad({ applyDeepLink: false }));
       $('s1-sidebar-toggle-btn')?.addEventListener('click', () => setSidebarCollapsed(!state.sidebarCollapsed));
       $('s1-right-tab-slides')?.addEventListener('click', () => setRightPane('slides', true));
       $('s1-right-tab-tutor')?.addEventListener('click', () => setRightPane('tutor', true));
       $('s1-right-tab-source')?.addEventListener('click', () => setRightPane('source', false));
       $('s1-right-tabs')?.addEventListener('keydown', e => {
         if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-        // Only cycle through tabs that are currently visible so the Source tab is
-        // reachable once a course file has been opened.
         const order = [
           ['slides', 's1-right-tab-slides'],
           ['tutor', 's1-right-tab-tutor'],
@@ -2123,13 +2241,13 @@
       $('s1-export-md')?.addEventListener('click', () => {
         closeHeaderMenu();
       });
-      doc.addEventListener('click', e => {
+      doc.addEventListener?.('click', e => {
         const wrap = $('s1-header-menu-wrap');
         const pop = $('s1-header-more-popover');
         if (!pop || pop.hidden) return;
         if (wrap?.contains && !wrap.contains(e.target)) closeHeaderMenu();
       });
-      doc.addEventListener('keydown', e => {
+      doc.addEventListener?.('keydown', e => {
         if (e.key === 'Escape') {
           const pop = $('s1-header-more-popover');
           if (pop && !pop.hidden) {
@@ -2145,7 +2263,6 @@
       });
 
       const courseSelect = $('s1-course-select');
-      const ids = Object.keys(state.courses);
       if (courseSelect) {
         courseSelect.addEventListener('change', () => void loadCourseSessions(courseSelect.value));
       }
@@ -2203,7 +2320,6 @@
       });
       $('s1-cancel-btn')?.addEventListener('click', () => void cancelActiveTask());
 
-      // Mount voice input into code answer draft slot if available
       const voiceSlot = $('s1-voice-slot');
       const answerEl = $('s1-answer');
       if (voiceSlot && answerEl && global.StudyOneVoice?.attach) {
@@ -2220,34 +2336,110 @@
           },
         });
       }
+    }
 
-      const lectureId = params.get('lecture') || '';
-      const lectureNode = (state.skillGraph?.nodes || []).find(n => n.lec_id === lectureId);
-      const initialCourse = params.get('course') && state.courses[params.get('course')]
-        ? params.get('course')
+    async function retryCatalogLoad(options = {}) {
+      const applyDeepLink = options.applyDeepLink === true;
+      const preferredSessionId = state.activeSession?.session_id || null;
+      const params = new URLSearchParams(global.location?.search || '');
+      const ctx = navigationContext();
+      const lectureId = applyDeepLink ? (params.get('lecture') || '') : '';
+      const retryBtn = $('s1-catalog-retry-btn');
+      const sidebarRetry = $('s1-sidebar-retry-btn');
+      if (retryBtn) retryBtn.disabled = true;
+      if (sidebarRetry) sidebarRetry.disabled = true;
+      state.catalogLoadError = '';
+      syncCatalogErrorUi();
+      await loadTracks();
+      if (!isCurrent(ctx)) {
+        if (retryBtn) retryBtn.disabled = false;
+        if (sidebarRetry) sidebarRetry.disabled = false;
+        return null;
+      }
+      let catalog = null;
+      try {
+        catalog = await refreshCoursesMeta(ctx);
+      } catch (err) {
+        if (!isCurrent(ctx)) {
+          if (retryBtn) retryBtn.disabled = false;
+          if (sidebarRetry) sidebarRetry.disabled = false;
+          return null;
+        }
+        state.catalogLoadError = err.message || String(err);
+        renderLearningDocs();
+        populateCourseSelect();
+        renderCourseRoadmap();
+        renderSkillSidebar();
+        setLayoutMode(isCourseTrack() ? 'video' : 'code');
+        syncEmptyCourseState();
+        setStatus('s1-code-status', '课程目录加载失败：' + state.catalogLoadError, 's1-status-bad');
+        if (retryBtn) retryBtn.disabled = false;
+        if (sidebarRetry) sidebarRetry.disabled = false;
+        if (lectureId && isCurrent(ctx)) await openIngestModal(lectureId, ctx);
+        return null;
+      }
+      if (retryBtn) retryBtn.disabled = false;
+      if (sidebarRetry) sidebarRetry.disabled = false;
+      if (!isCurrent(ctx)) return null;
+      renderLearningDocs();
+      populateCourseSelect();
+      renderCourseRoadmap();
+      renderSkillSidebar();
+      setLayoutMode(isCourseTrack() ? 'video' : 'code');
+
+      const courseSelect = $('s1-course-select');
+      const ids = Object.keys(state.courses);
+      const lectureNode = lectureId ? (state.skillGraph?.nodes || []).find(n => n.lec_id === lectureId) : null;
+      // An unpublished lecture has no learning node: open its import receipt directly.
+      // Never initialize a different course/session as a side effect of a resume link.
+      if (lectureId && !lectureNode) {
+        syncEmptyCourseState();
+        if (isCurrent(ctx)) await openIngestModal(lectureId, ctx);
+        return catalog;
+      }
+      if (lectureId) {
+        await openIngestModal(lectureId, ctx);
+        if (!isCurrent(ctx)) return null;
+      }
+      const requestedCourse = applyDeepLink ? params.get('course') : state.currentCourse;
+      const initialCourse = requestedCourse && state.courses[requestedCourse]
+        ? requestedCourse
         : (lectureNode?.course_id || (state.courses['D1/main'] ? 'D1/main' : ids[0]));
       syncEmptyCourseState();
       if (initialCourse) {
         if (courseSelect) courseSelect.value = initialCourse;
-        await loadCourseSessions(initialCourse, params.get('session'));
+        setStatus('s1-code-status', '', 's1-muted');
+        await loadCourseSessions(initialCourse, applyDeepLink ? params.get('session') : preferredSessionId);
       } else {
         setStatus('s1-code-status', isCourseTrack()
           ? ''
           : '未在 docs/tutor/modules/ 发现课程模块。', isCourseTrack() ? 's1-muted' : 's1-status-bad');
       }
-      if (lectureId) await openIngestModal(lectureId);
       return catalog;
+    }
+
+    async function init() {
+      const params = new URLSearchParams(global.location?.search || '');
+      const initialTrack = params.get('track') || 'studyone-code';
+      state.currentTrack = initialTrack;
+      bindInteractions();
+      void refreshResumeQueue();
+      setLayoutMode(isCourseTrack() ? 'video' : 'code');
+      return retryCatalogLoad({ applyDeepLink: true });
     }
 
     return {
       state,
       init,
+      retryCatalogLoad,
       loadTracks,
       switchTrack,
       setLayoutMode,
       setRightPane,
       setSidebarCollapsed,
       openIngestModal,
+      refreshResumeQueue,
+      resumeHref,
       selectExercise,
       revealAnswer,
       jumpToStepIndex,

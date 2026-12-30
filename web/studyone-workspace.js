@@ -126,20 +126,17 @@
         const data = await clone.json().catch(() => null);
         if (data?.doc_id) rememberDocument(data);
       }
-      if (typeof rawUrl === 'string' && rawUrl.startsWith('/api/') && typeof response?.clone === 'function') {
-        const ctype = response.headers?.get?.('content-type') || response.headers?.get?.('Content-Type') || '';
-        if (!response.ok || ctype.includes('application/json')) {
-          const clone = response.clone();
-          const data = await clone.json().catch(() => null);
-          if (data && typeof data.error === 'string') {
-            const fixed = normalizeModelErrorText(data.error);
-            if (fixed !== data.error) {
-              return new Response(JSON.stringify({ ...data, error: fixed }), {
-                status: response.status,
-                statusText: response.statusText,
-                headers: { 'Content-Type': 'application/json; charset=utf-8' },
-              });
-            }
+      if (!response.ok && typeof rawUrl === 'string' && rawUrl.startsWith('/api/') && typeof response?.clone === 'function') {
+        const clone = response.clone();
+        const data = await clone.json().catch(() => null);
+        if (data && typeof data.error === 'string') {
+          const fixed = normalizeModelErrorText(data.error);
+          if (fixed !== data.error) {
+            return new Response(JSON.stringify({ ...data, error: fixed }), {
+              status: response.status,
+              statusText: response.statusText,
+              headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            });
           }
         }
       }
@@ -150,6 +147,11 @@
   function mountWorkspaceChrome() {
     const doc = global.document;
     if (!doc?.body) return;
+    const space = workspace === 'books' ? 'book' : 'lit';
+    if (doc.documentElement) {
+      if (doc.documentElement.dataset) doc.documentElement.dataset.space = space;
+      else doc.documentElement.setAttribute?.('data-space', space);
+    }
     doc.body.dataset.workspace = workspace;
     doc.title = workspace === 'books' ? 'StudyOne · 技术书籍学习' : 'StudyOne · 文献阅读';
 
@@ -195,8 +197,6 @@
       const brandMenu = doc.getElementById('brand-menu');
       if (brandMenu) brandMenu.after(switcher);
       else bar.prepend(switcher);
-      const oldTutorLink = bar.querySelector('a[href="/study.html"]');
-      if (oldTutorLink) oldTutorLink.hidden = true;
     }
 
     const pickEl = doc.getElementById('pick');

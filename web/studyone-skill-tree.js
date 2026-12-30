@@ -335,10 +335,10 @@
               ${colHeaders}
               <svg class="st-svg" width="${layout.width}" height="${layout.height}" viewBox="0 0 ${layout.width} ${layout.height}">
                 <defs>
-                  <marker id="st-arrow-on" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <marker id="st-arrow-on" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
                     <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
                   </marker>
-                  <marker id="st-arrow-off" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <marker id="st-arrow-off" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
                     <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
                   </marker>
                 </defs>

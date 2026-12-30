@@ -1,12 +1,126 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="zh-CN" data-space="code">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>StudyOne · Tutor</title>
+<link rel="stylesheet" href="/tokens.css">
+<link rel="stylesheet" href="/studyone-shell.css">
 <style>
-*{box-sizing:border-box}body{background:#f6f6f0;color:#203731;font:16px/1.75 system-ui;margin:auto;max-width:1150px;padding:3vw}
-header,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{border-bottom:1px solid #ccd6ce;padding-bottom:18px}b{font-size:22px}a,small,summary{color:#206755}main{display:grid;grid-template-columns:1fr 2fr;gap:4vw;margin-top:36px}
-section,aside{min-width:0}article{padding:24px;background:white;border-radius:14px;margin:16px 0}h1{font-size:28px;line-height:1.4;margin:8px 0}h2{font-size:19px}select,textarea,button{font:inherit;padding:10px;border:1px solid #bdcdc3;border-radius:9px;background:white;max-width:100%}textarea{width:100%}button,summary{cursor:pointer}button[type=submit]{background:#18594d;color:white;padding:9px 24px}button:disabled{opacity:.5}pre,#log p,#reply{white-space:pre-wrap;overflow-wrap:anywhere}pre{font:14px/1.65 monospace;background:#e9efe8;padding:16px}details{margin:12px 0}#log p:nth-child(odd){border-left:3px solid #bb812c;padding-left:14px}small{display:block} @media(max-width:760px){main{display:flex;flex-direction:column}section{order:-1}}
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--c-bg);
+    color: var(--c-ink);
+    font: var(--fs-md, 15px)/1.75 var(--font-sans, system-ui, sans-serif);
+  }
+  .study-wrap {
+    margin: 0 auto;
+    max-width: 1150px;
+    padding: 24px 24px 44px;
+  }
+  footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  a, small, summary { color: var(--c-muted); }
+  a:hover, summary:hover { color: var(--accent); }
+  main {
+    display: grid;
+    grid-template-columns: minmax(260px, 1fr) minmax(0, 2fr);
+    gap: 32px;
+  }
+  section, aside { min-width: 0; }
+  article {
+    padding: 20px 24px;
+    background: var(--c-paper);
+    border: 1px solid var(--c-line);
+    border-radius: var(--r-m, 10px);
+    margin: 16px 0;
+  }
+  h1 { font-size: var(--fs-2xl, 28px); line-height: 1.35; margin: 8px 0; }
+  h2 { font-size: var(--fs-lg, 18px); margin: 14px 0 8px; }
+  select, textarea, button {
+    font: inherit;
+    padding: 8px 12px;
+    border: 1px solid var(--c-line);
+    border-radius: var(--r-s, 6px);
+    background: var(--c-paper);
+    color: var(--c-ink);
+    max-width: 100%;
+  }
+  select, button { min-height: var(--control-h, 32px); }
+  textarea { width: 100%; }
+  button, summary { cursor: pointer; }
+  button:hover:not(:disabled) {
+    background: var(--c-soft);
+    border-color: var(--accent);
+  }
+  button[type=submit] {
+    background: var(--accent);
+    color: var(--on-accent);
+    border-color: var(--accent);
+    padding: 8px 20px;
+    font-weight: 600;
+  }
+  button[type=submit]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 88%, var(--c-ink));
+    color: var(--on-accent);
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  summary:focus-visible,
+  a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  pre, #log p, #reply { white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre {
+    font: var(--fs-sm, 13.5px)/1.65 var(--font-mono, ui-monospace, Consolas, monospace);
+    background: var(--c-soft);
+    border: 1px solid var(--c-line);
+    border-radius: var(--r-s, 6px);
+    padding: 14px 16px;
+  }
+  details { margin: 12px 0; }
+  #log p {
+    padding: 8px 0;
+    margin: 10px 0;
+  }
+  #log p:nth-child(odd) {
+    border-left: 3px solid var(--c-code);
+    padding-left: 14px;
+  }
+  small { display: block; font-size: var(--fs-xs, 12px); }
+  @media (max-width: 760px) {
+    .study-wrap { padding: 16px 14px 32px; }
+    main { display: flex; flex-direction: column; gap: 20px; }
+    section { order: -1; }
+  }
 </style>
-<header><b>StudyOne　<small style="display:inline">Tutor</small></b><a href="/">返回 StudyOne 首页</a></header>
+</head>
+<body>
+<header class="s1-shell-bar" role="banner">
+  <div class="s1-shell-left">
+    <a class="s1-brand" href="/" aria-label="StudyOne 首页">
+      <span class="s1-brand-mark" aria-hidden="true">S1</span>
+      <span>StudyOne</span>
+    </a>
+    <span class="s1-muted">Tutor 兼容练习页</span>
+  </div>
+  <div class="s1-shell-right">
+    <a class="s1-nav-link" href="/code">课程与知识学习</a>
+    <a class="s1-nav-link" href="/">返回 StudyOne 首页</a>
+  </div>
+</header>
+<div class="study-wrap">
 <main><aside><small>学习模块</small><select id="course" aria-label="学习模块"></select>
 <h2>学习记录</h2><div id="state"></div><details><summary>查看完整学习路线</summary><pre id="map"></pre></details>
 <p>断点来自项目课程。网页练习只保存在本浏览器，不会修改原课程或能力评级。</p></aside>
@@ -16,9 +130,26 @@ section,aside{min-width:0}article{padding:24px;background:white;border-radius:14
 <form><textarea rows="5" id="answer" required maxlength="4000" placeholder="写下你的思路，或告诉导师你卡在哪一步…" aria-label="你的回答"></textarea>
 <small id="model"></small><footer><button type="button" id="clear">清空本课练习</button><button type="submit" id="send" disabled>提交给导师</button></footer></form>
 </section></main>
+</div>
 <script type="module">
 const el=id=>document.getElementById(id), show=(id,v)=>el(id).textContent=v||"";
 let data,history=[],key;
+function friendlyError(err,scene){
+ const msg=String(err&&err.message||err||"");
+ if(!msg||/failed to fetch|networkerror|load failed/i.test(msg)){
+  return scene==="init"?"无法读取课程，请检查本地服务是否运行。":"无法连接本地服务，请检查服务是否运行后重试。";
+ }
+ const m=msg.match(/^HTTP_(\d+)$/);
+ if(m){
+  const code=Number(m[1]);
+  if(code===401||code===403)return "当前页面仅支持在本机浏览器访问。";
+  if(code===404)return scene==="init"?"无法读取课程，请检查本地服务是否运行。":"未找到导师接口，请检查本地服务是否运行。";
+  if(code===429)return "请求过于频繁或模型额度受限，请稍后重试。";
+  if(code>=500)return "本地服务处理请求时出错，请检查模型配置或服务日志后重试。";
+  return scene==="init"?"无法读取课程，请检查本地服务是否运行。":"提交未成功，请检查输入或本地服务状态后重试。";
+ }
+ return msg;
+}
 function render(){
  el("log").replaceChildren();
  history.forEach((v,i)=>{const p=document.createElement("p");p.textContent=(i%2?"导师 · ":"我 · ")+v;el("log").append(p)});
@@ -45,7 +176,7 @@ document.querySelector("form").onsubmit=async e=>{
  show("reply","导师正在阅读…");
  try{
  const res=await fetch("/api/study",{method:"POST",headers:{"Content-Type":"application/json","X-Study":"1"},body:JSON.stringify({provider:data.provider,course:el("course").value,history:[...history.slice(-10),q]})});
- if(!res.ok)throw Error("请求失败 "+res.status);
+ if(!res.ok)throw Error("HTTP_"+res.status);
  const reader=res.body.pipeThrough(new TextDecoderStream()).getReader();let buf="",out="",final="";
  while(true){const {value,done}=await reader.read();if(done)break;buf+=value;
  const lines=buf.split("\n");buf=lines.pop();
@@ -53,9 +184,12 @@ document.querySelector("form").onsubmit=async e=>{
  if(msg.delta)show("reply",out+=msg.delta);if(msg.answer)final=msg.answer}}
  if(!final)throw Error("连接中断，请重试");
  history.push(q,final);localStorage.setItem(key,JSON.stringify(history));localStorage.removeItem(key+":draft");load()
- }catch(err){show("reply",err.message)}finally{controls.forEach(id=>el(id).disabled=false)}
+ }catch(err){show("reply",friendlyError(err,"submit"))}finally{controls.forEach(id=>el(id).disabled=false)}
 };
-try{data=await (await fetch("/api/study")).json();if(data.error)throw Error(data.error);
+try{const r=await fetch("/api/study");if(r&&r.ok===false)throw Error("HTTP_"+r.status);
+ data=await r.json();if(data.error)throw Error(data.error);
  for(const [id,c] of Object.entries(data.courses))el("course").add(new Option(c.title,id));
- show("map",data.roadmap);load()}catch(err){show("progress",err.message)}
-</script></html>
+ show("map",data.roadmap);load()}catch(err){show("progress",friendlyError(err,"init"))}
+</script>
+</body>
+</html>

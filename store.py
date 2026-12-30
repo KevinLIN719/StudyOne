@@ -45,21 +45,40 @@ def store_path(sha):
     return context.record(sha) if context else os.path.join(STORE_DIR, "%s.json" % sha[:12])
 
 
+class StoreRecordError(ValueError):
+    """An existing record cannot be trusted; callers must never recreate it."""
+
+    def __init__(self, reason):
+        super().__init__("阅读记录读取失败（" + reason + "），已停止操作以保护原笔记，请检查记录文件或备份")
+
+
 def load(sha):
     p = store_path(sha)
-    if not os.path.isfile(p):
-        return None
     try:
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
+    except FileNotFoundError as exc:
+        # A dangling link is an existing, unreadable record, not a new document.
+        if os.path.lexists(p):
+            raise StoreRecordError("文件不可读取") from exc
         return None
-    if not isinstance(data, dict) or data.get("sha") != sha:
-        return None
+    except (OSError, ValueError) as exc:
+        raise StoreRecordError("文件不可读取或 JSON 损坏") from exc
+    if not isinstance(data, dict):
+        raise StoreRecordError("记录格式无效")
+    if data.get("sha") != sha:
+        raise StoreRecordError("文档标识不匹配")
     return data
 
 
 def save(sha, data):
+    from workspace_store import LOCK
+    with LOCK:
+        load(sha)  # Validate even direct saves before creating directories or temp files.
+        return _save_validated(sha, data)
+
+
+def _save_validated(sha, data):
     context = _active()
     if context:
         from workspace_store import DOCUMENTS, LOCK, TASK, atomic_json
@@ -101,6 +120,13 @@ def delete(sha, block_updates=False):
 
 
 def merge(sha, patch, path=None):
+    """Atomically read, merge and persist a record, including standalone callers."""
+    from workspace_store import LOCK
+    with LOCK:
+        return _merge_locked(sha, patch, path)
+
+
+def _merge_locked(sha, patch, path=None):
     """Incrementally merge partial paper results and user records into the store file."""
     bookmark = patch.get('reading_bookmark')
     if isinstance(bookmark, dict) and 'bookmarks' in bookmark:
@@ -284,8 +310,15 @@ def library():
                 d = json.load(f)
         except Exception:
             continue
+        if not isinstance(d, dict) or not isinstance(d.get("sha"), str):
+            continue
+        sha = d["sha"]
+        if name != (sha if context else sha[:12]) + ".json":
+            continue
         parse = d.get("parse") or {}
         summary = d.get("summary") or {}
+        if not isinstance(parse, dict) or not isinstance(summary, dict):
+            continue
         rows.append({
             "sha": d.get("sha"),
             "file": d.get("file"),

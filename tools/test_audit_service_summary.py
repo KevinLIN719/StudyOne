@@ -20,12 +20,12 @@ class AggregateTests(unittest.TestCase):
         self.handler.context = lambda name: ws.WorkspaceContext(name, self.root)
         self.handler.send_json = lambda data, code=200: (code, data)
 
-    def test_recent_sessions_include_same_course_in_separate_tracks(self):
+    def test_recent_sessions_include_same_session_id_in_separate_tracks(self):
         for tid, updated in [("one", 1), ("two", 2)]:
             base = self.context.state / "tracks" / tid
             ws.atomic_json(base / "track.json", {"track_id": tid, "title": tid})
             ws.atomic_json(base / "sessions" / ("a" * 32 + ".json"), {
-                "course_id": "same/main", "session_id": "a" * 32,
+                "course_id": f"track/{tid}/main", "session_id": "a" * 32,
                 "updated_at": updated, "draft": "private", "turns": ["secret"],
             })
         rows = server.recent_course_sessions(self.context)

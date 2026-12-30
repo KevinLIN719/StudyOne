@@ -175,6 +175,7 @@
     let viewMode = 'split'; // 'split' | 'video' | 'slides'
     let bottomTab = 'summary'; // 'summary' | 'exercises' | 'transcript'
     let autoPause = true;
+    let activePdfId = '';
     let slidePage = 1;
     let slideZoom = false;
     let slideTextFallback = false;
@@ -253,20 +254,65 @@
       return minT;
     }
 
+    function collectPdfIds(ctx, stepSlides = []) {
+      const ids = [];
+      const add = id => {
+        const s = String(id || '').trim();
+        if (s && !ids.includes(s)) ids.push(s);
+      };
+      for (const s of stepSlides) add(s?.asset_id);
+      for (const id of (ctx?.course?.pdf_asset_ids || [])) add(id);
+      for (const id of (ctx?.framework?.pdf_asset_ids || [])) add(id);
+      add(ctx?.course?.pdf_asset_id);
+      add(ctx?.framework?.pdf_asset_id);
+      for (const ev of Object.values(ctx?.framework?.evidence || {})) {
+        if (ev?.kind === 'slide') add(ev.asset_id);
+      }
+      return ids;
+    }
+
+    function resolvePdfMeta(ctx, pdfId) {
+      const assets = Array.isArray(ctx?.pdfAssets) ? ctx.pdfAssets : [];
+      const found = assets.find(a => a && a.asset_id === pdfId) || null;
+      const rawCount = Number(found?.page_count || 0);
+      const totalPages = Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 0;
+      const name = String(found?.display_name || found?.source_name || '').trim();
+      return { id: pdfId, name, totalPages };
+    }
+
     function renderSlidesBody(slidesBox, ctx, stepSlides) {
       if (!slidesBox) return;
-      const pdfId = ctx.course?.pdf_asset_id;
-      if (!pdfId) {
-        slidesBox.innerHTML = '<div class="s1-stage-empty">本课程未绑定课件 PDF。</div>';
+      const pdfIds = collectPdfIds(ctx, stepSlides);
+      if (!pdfIds.length) {
+        slidesBox.innerHTML = '<div class="s1-stage-empty">本视频无对应课件</div>';
         return;
       }
+      if (!activePdfId || !pdfIds.includes(activePdfId)) {
+        activePdfId = pdfIds[0];
+      }
+      const pdfId = activePdfId;
+      const pdfMeta = resolvePdfMeta(ctx, pdfId);
+      const totalPages = pdfMeta.totalPages;
+      if (slidePage < 1) slidePage = 1;
+      if (totalPages > 0 && slidePage > totalPages) slidePage = totalPages;
+
       const urlPng = slidePageUrl(ctx.trackId, pdfId, slidePage, 'png');
-      const pills = stepSlides.map(s =>
-        `<button type="button" class="s1-slide-pill${Number(s.page) === slidePage ? ' is-active' : ''}" data-slide-goto="${esc(s.page)}">第 ${esc(s.page)} 页</button>`
-      ).join('');
+      const multiPdf = pdfIds.length > 1;
+      const pdfSelector = multiPdf
+        ? `<select class="s1-slide-pdf-select" data-slide-pdf-select aria-label="切换课件 PDF" style="max-width:190px;font-size:12px">${pdfIds.map(id => {
+          const m = resolvePdfMeta(ctx, id);
+          return `<option value="${esc(id)}"${id === pdfId ? ' selected' : ''}>${esc(m.name || id)}</option>`;
+        }).join('')}</select>`
+        : (pdfMeta.name ? `<span class="s1-muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px" title="${esc(pdfMeta.name)}">${esc(pdfMeta.name)}</span>` : '');
+      const pills = stepSlides.map(s => {
+        const sPdf = s.asset_id || pdfId;
+        const isAct = Number(s.page) === slidePage && sPdf === pdfId;
+        return `<button type="button" class="s1-slide-pill${isAct ? ' is-active' : ''}" data-slide-goto="${esc(s.page)}" data-slide-pdf="${esc(sPdf)}">第 ${esc(s.page)} 页</button>`;
+      }).join('');
+      const atEnd = totalPages > 0 && slidePage >= totalPages;
       slidesBox.innerHTML = `
         <div class="s1-slide-toolbar">
-          <div class="s1-slide-pills">${pills}</div>
+          <div class="s1-slide-pills">${pdfSelector}${pills}</div>
           <div class="s1-slide-actions">
             <button type="button" class="s1-btn s1-btn-sm" data-slide-zoom aria-label="${slideZoom ? '还原课件缩放' : '放大课件'}">${slideZoom ? '还原' : '放大'}</button>
             <button type="button" class="s1-btn s1-btn-sm" data-slide-text aria-label="${slideTextFallback ? '查看课件原图' : '查看课件纯文本'}">${slideTextFallback ? '原图' : '纯文本'}</button>
@@ -280,24 +326,38 @@
         <div class="s1-slide-foot">
           <div class="s1-slide-nav">
             <button type="button" class="s1-btn s1-btn-sm" data-slide-prev aria-label="上一页" ${slidePage <= 1 ? 'disabled' : ''}>‹</button>
-            <span class="s1-slide-cur">${esc(slidePage)}${stepSlides.length ? ` / ${esc(Math.max(slidePage, ...stepSlides.map(s => Number(s.page) || 1)))}` : ''}</span>
-            <button type="button" class="s1-btn s1-btn-sm" data-slide-next aria-label="下一页">›</button>
+            <span class="s1-slide-cur">${esc(slidePage)}${totalPages > 0 ? ` / ${esc(totalPages)}` : ''}</span>
+            <button type="button" class="s1-btn s1-btn-sm" data-slide-next aria-label="下一页" ${atEnd ? 'disabled' : ''}>›</button>
           </div>
         </div>
       `;
 
+      slidesBox.querySelector?.('[data-slide-pdf-select]')?.addEventListener('change', e => {
+        const nextId = String(e.target.value || '').trim();
+        if (nextId && nextId !== activePdfId) {
+          activePdfId = nextId;
+          slidePage = 1;
+          slideTextFallback = false;
+          renderSlidesBody(slidesBox, ctx, stepSlides);
+        }
+      });
       slidesBox.querySelector?.('[data-slide-prev]')?.addEventListener('click', () => {
         if (slidePage > 1) {
           slidePage -= 1;
+          slideTextFallback = false;
           renderSlidesBody(slidesBox, ctx, stepSlides);
         }
       });
       slidesBox.querySelector?.('[data-slide-next]')?.addEventListener('click', () => {
+        if (totalPages > 0 && slidePage >= totalPages) return;
         slidePage += 1;
+        slideTextFallback = false;
         renderSlidesBody(slidesBox, ctx, stepSlides);
       });
       slidesBox.querySelectorAll?.('[data-slide-goto]').forEach(btn => {
         btn.addEventListener('click', () => {
+          const targetPdf = String(btn.dataset.slidePdf || '').trim();
+          if (targetPdf) activePdfId = targetPdf;
           slidePage = Number(btn.dataset.slideGoto) || 1;
           slideTextFallback = false;
           renderSlidesBody(slidesBox, ctx, stepSlides);
@@ -581,9 +641,19 @@
       const doneSet = new Set(ctx.session?.completed_steps || []);
       const stepEvidence = filterStepEvidence(ctx.framework, curStep?.evidence_ids || []);
 
-      if (stepEvidence.slides.length && !stepEvidence.slides.some(s => Number(s.page) === slidePage)) {
-        slidePage = Number(stepEvidence.slides[0].page) || 1;
-        slideTextFallback = false;
+      const firstSlide = stepEvidence.slides[0] || null;
+      if (firstSlide) {
+        const curMatches = stepEvidence.slides.some(s =>
+          Number(s.page) === slidePage && (!s.asset_id || s.asset_id === activePdfId)
+        );
+        if (!curMatches) {
+          if (firstSlide.asset_id) activePdfId = firstSlide.asset_id;
+          slidePage = Number(firstSlide.page) || 1;
+          slideTextFallback = false;
+        }
+      } else {
+        const pdfIds = collectPdfIds(ctx, []);
+        if (!pdfIds.includes(activePdfId)) activePdfId = pdfIds[0] || '';
       }
 
       const pairing = ctx.course.pairing_status || 'unverified';
@@ -724,6 +794,7 @@
     function jumpToEvidence(ev) {
       if (!ev || !latestCtx) return;
       if (ev.kind === 'slide' && ev.page) {
+        if (ev.asset_id) activePdfId = String(ev.asset_id);
         slidePage = Number(ev.page) || 1;
         slideTextFallback = false;
         if (viewMode === 'video') {

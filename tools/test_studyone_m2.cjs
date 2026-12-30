@@ -364,21 +364,83 @@ function makeFakeDom() {
   const bmSrc = fs.readFileSync('web/reading-bookmark.js', 'utf8');
   assert(!bmSrc.includes('bookmark.png') && !bmSrc.includes('bookmark-peek.png'));
 
-  // Home Hub rendering
+  // Home Hub rendering, entry deduplication, fallback settings button & single-refresh on save
+  const tokensCss = fs.readFileSync('web/tokens.css', 'utf8');
+  assert(tokensCss.includes('--c-lit: #1F5C8A') && tokensCss.includes('--c-book: #1F6B54') && tokensCss.includes('--c-code: #6D478F'));
+  assert(tokensCss.includes('[data-space="lit"]') && tokensCss.includes('[data-space="book"]') && tokensCss.includes('[data-space="code"]'));
+  assert(tokensCss.includes('--r-s: 6px') && tokensCss.includes('--r-m: 10px') && tokensCss.includes('--control-h: 32px'));
+  assert(tokensCss.includes('prefers-reduced-motion'));
+
+  const buttonsCss = fs.readFileSync('web/buttons.css', 'utf8');
+  for (const oldHex of ['#954721', '#f9eee5', '#f2e1d3', '#a25535', '#faeee5', '#8a6c57']) {
+    assert(!buttonsCss.toLowerCase().includes(oldHex), `buttons.css must not hardcode terracotta ${oldHex}`);
+  }
+  assert(buttonsCss.includes('color-mix(in srgb, var(--accent'));
+
+  const shellCss = fs.readFileSync('web/studyone-shell.css', 'utf8');
+  assert(shellCss.includes('--s1-bg: var(--c-bg'));
+  assert(shellCss.includes('.s1-nav-link:focus-visible') && shellCss.includes('.s1-btn:focus-visible'));
+
+  const homeCss = fs.readFileSync('web/studyone-home.css', 'utf8');
+  assert(homeCss.includes('border-top: 3px solid'));
+  assert(homeCss.includes('border-radius: var(--r-m, 10px)'));
+
+  assert(indexHtml.indexOf('/tokens.css') > 0 && indexHtml.indexOf('/tokens.css') < indexHtml.indexOf('/studyone-shell.css'),
+    'index.html must load /tokens.css before /studyone-shell.css');
+  assert(!indexHtml.includes('data-import-legacy='), 'index.html cards must not duplicate legacy import buttons');
+  assert(indexHtml.includes('id="s1-legacy-banner-target"'), 'legacy banner must preserve target workspace selector');
+  assert(/id="s1-hero-settings"[^>]*hidden/.test(indexHtml), 'hero settings button must be hidden by default');
+
   for (const id of [
+    's1-shell-root', 's1-tasks-badge', 's1-tasks-btn', 's1-theme-select', 's1-settings-btn',
+    's1-hero-settings', 's1-legacy-open', 's1-legacy-banner-target',
     's1-health-text', 's1-health-vision', 's1-health-rev', 's1-home-status',
     's1-metrics-literature', 's1-recent-literature',
     's1-metrics-books', 's1-recent-books',
     's1-metrics-code', 's1-recent-code',
     's1-legacy-banner', 's1-legacy-copy',
   ]) doc._register(id);
-  await ctx.StudyOneHome.refresh(doc);
+  doc.getElementById('s1-hero-settings').hidden = true;
+  doc.getElementById('s1-legacy-banner-target').value = 'books';
+
+  await ctx.StudyOneHome.init(doc);
   assert(doc.getElementById('s1-metrics-literature').innerHTML.includes('3'));
   assert(doc.getElementById('s1-recent-literature').innerHTML.includes('/literature?doc=d1'));
   assert(doc.getElementById('s1-recent-books').innerHTML.includes('/books?doc=b1'));
   assert(doc.getElementById('s1-recent-code').innerHTML.includes('/code?course=D1%2Fmain&session=s1'));
   assert.equal(doc.getElementById('s1-legacy-banner').hidden, false);
   assert(doc.getElementById('s1-legacy-copy').textContent.includes('7 份 PDF'));
+  assert.equal(doc.getElementById('s1-hero-settings').hidden, true, 'fallback settings stays hidden when header & APIs succeed');
+
+  // Legacy banner forwards selected target workspace to openLegacyImporter
+  let openedLegacyTarget = null;
+  const origOpenLegacy = ctx.StudyOneShell.openLegacyImporter;
+  ctx.StudyOneShell.openLegacyImporter = (ws) => { openedLegacyTarget = ws; };
+  doc.getElementById('s1-legacy-open').dispatch('click');
+  assert.equal(openedLegacyTarget, 'books');
+  ctx.StudyOneShell.openLegacyImporter = origOpenLegacy;
+
+  // Clicking top-bar settings button and saving settings refreshes summary exactly once (no double refresh)
+  doc.getElementById('s1-settings-btn').dispatch('click');
+  await new Promise(r => setImmediate(r));
+  doc.getElementById('s1-discussion-retitle').checked = true;
+  const beforeSaveCalls = calls.length;
+  await ctx.StudyOneSettings.save();
+  await new Promise(r => setImmediate(r));
+  const afterSaveCalls = calls.slice(beforeSaveCalls);
+  assert.equal(afterSaveCalls.filter(c => c.url === '/api/health').length, 1, 'must refresh /api/health once on settings save');
+  assert.equal(afterSaveCalls.filter(c => c.url === '/api/workspaces/summary').length, 1, 'must refresh /api/workspaces/summary once on settings save');
+
+  // When summary API fails, fallback settings button unhides
+  const origFetch = ctx.fetch;
+  ctx.fetch = async (url) => {
+    if (url === '/api/health') return { ok: false, status: 503, json: async () => ({ error: 'offline' }) };
+    if (url === '/api/workspaces/summary') return { ok: false, status: 503, json: async () => ({ error: 'offline' }) };
+    return origFetch(url);
+  };
+  await ctx.StudyOneHome.refresh(doc);
+  assert.equal(doc.getElementById('s1-hero-settings').hidden, false, 'fallback settings button must appear when summary/health fails');
+  ctx.fetch = origFetch;
 
   console.log('PASS StudyOne M2 shell, settings center (text+vision subscription/API), legacy importer and home hub');
 })().catch(err => {

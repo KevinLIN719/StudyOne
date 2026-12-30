@@ -1,6 +1,9 @@
 """OpenAI-compatible LLM client, cost estimation, quote matching, summary, annotation, and Q&A helpers."""
 
 import json
+import errno
+import http.client
+import socket
 import math
 import os
 import re
@@ -397,23 +400,46 @@ def _has_system_proxy():
         return False
 
 
+class ModelResultUnknown(RuntimeError):
+    """A POST may have been accepted; automatic replay could bill twice."""
+
+    def __init__(self):
+        super().__init__("\u6a21\u578b\u8bf7\u6c42\u8d85\u65f6\u6216\u8fde\u63a5\u4e2d\u65ad\uff0c\u7ed3\u679c\u672a\u77e5\uff1b\u53ef\u80fd\u5df2\u4ea7\u751f\u8d39\u7528\uff0c\u5df2\u505c\u6b62\u81ea\u52a8\u91cd\u53d1\uff0c\u8bf7\u786e\u8ba4\u540e\u51b3\u5b9a\u662f\u5426\u91cd\u8bd5")
+
+
+def _before_send_failure(exc):
+    """Only DNS resolution or explicit refusal proves no request was sent.
+
+    urllib timeouts do not identify connect/read phase, and are never safe.
+    """
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, (socket.gaierror, ConnectionRefusedError)) or (
+        isinstance(reason, OSError) and reason.errno == errno.ECONNREFUSED)
+
+
 def _open(req, timeout):
-    """Open HTTP request using configured direct/proxy order with automatic fallback."""
+    """Fallback POSTs only after proven pre-send failure; do not replay unknown results."""
     order = (_OPENER_SYS, _OPENER_DIRECT) if _use_system_proxy() else (_OPENER_DIRECT, _OPENER_SYS)
     first_err = None
+    is_post = req.get_method() == "POST"
     for opener in order:
         if opener is _OPENER_SYS and not _has_system_proxy():
             continue
         try:
             return opener.open(req, timeout=timeout)
         except urllib.error.HTTPError:
-            raise                      # Server already responded; do not retry via fallback channel.
+            raise
         except Exception as exc:
+            # Redirects prove an earlier server response, even if the next host fails DNS.
+            if is_post and (getattr(req, "redirect_dict", None) or not _before_send_failure(exc)):
+                if isinstance(exc, (OSError, urllib.error.URLError, http.client.HTTPException)):
+                    raise ModelResultUnknown() from exc
+                raise
             if first_err is None:
                 first_err = exc
     if first_err is not None:
         raise first_err
-    raise RuntimeError("没有可用的网络通道（直连与系统代理都没通）")
+    raise RuntimeError("\u6ca1\u6709\u53ef\u7528\u7684\u7f51\u7edc\u901a\u9053\uff08\u76f4\u8fde\u4e0e\u7cfb\u7edf\u4ee3\u7406\u90fd\u6ca1\u901a\uff09")
 
 
 def _invalid_json_constant(value):
@@ -492,19 +518,29 @@ def chat(messages, temperature=0.3, max_tokens=2400, timeout=120, json_mode=True
         },
         method="POST",
     )
+    opened = False
     try:
         with _open(req, timeout) as resp:
+            opened = True
             raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:400]
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:400]
+        except (OSError, http.client.HTTPException) as read_exc:
+            raise ModelResultUnknown() from read_exc
         raise RuntimeError("模型接口返回 HTTP %s：%s" % (exc.code, detail))
     except urllib.error.URLError as exc:
+        if opened or not _before_send_failure(exc):
+            raise ModelResultUnknown() from exc
         reason = exc.reason
         hint = ""
         if "UNEXPECTED_EOF" in str(reason) or "SSL" in str(reason):
             hint = ("｜这多半是本机代理/加速器掐断了 TLS（本项目默认已改直连）；"
                     "仍不行就关掉代理，或反向设 LLM_USE_SYSTEM_PROXY=1 强制走代理")
         raise RuntimeError("连不上模型接口（%s）：%s%s" % (cfg["base"], reason, hint))
+
+    except (OSError, http.client.HTTPException) as exc:
+        raise ModelResultUnknown() from exc
 
     try:
         data = json.loads(raw)
@@ -856,10 +892,14 @@ def _map_notes(parsed, budget):
         msg = [{"role": "system", "content": MAP_SYSTEM}, {"role": "user", "content": user}]
         try:
             raw, usage = chat_json(msg, temperature=0.2, max_tokens=2600)
+        except ModelResultUnknown:
+            raise
         except Exception:
             # Retry once per chunk; mark failed and continue so one chunk does not abort the document.
             try:
                 raw, usage = chat_json(msg, temperature=0.0, max_tokens=2600)
+            except ModelResultUnknown:
+                raise
             except Exception:
                 notes.append({"part": i, "of": len(chunks), "points": [],
                               "numbers": [], "terms": [], "failed": True})
@@ -957,6 +997,8 @@ def jump1(parsed, budget_override=None):
                     "cost": usage_info(merge_usage(usage, map_usage), config()["model"]),
                 }
             last_err = ValueError("模型输出缺少必要字段（tl_dr / claims / glossary）")
+        except ModelResultUnknown:
+            raise
         except Exception as exc:
             last_err = exc
     raise RuntimeError("第一跳失败：%s" % last_err)
@@ -1274,6 +1316,8 @@ def annotate_batch(parsed, idxs, timeout=120):
     t0 = _t.time()
     try:
         raw, usage = chat_json(msg, temperature=0.2, max_tokens=1600, timeout=timeout)
+    except ModelResultUnknown:
+        raise
     except Exception:
         raw, usage = chat_json(msg, temperature=0.0, max_tokens=1600, timeout=timeout)
 

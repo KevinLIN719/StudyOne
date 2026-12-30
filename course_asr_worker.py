@@ -8,11 +8,49 @@ course_capture_worker.run_worker; GPU busy raises gpu_lease.GpuBusy.
 The GPU lease encloses child startup, inference and Job teardown. No CPU/model
 download fallback. Live GPU throughput/accuracy requires integration acceptance.
 """
+import os
 from pathlib import Path
+import site
+import sys
 
 from course_capture_worker import (EXTERNAL as EXTERNAL, asr_environment, main, media_preflight,
                                    require_media_ready, run_worker)
 from gpu_lease import GPU
+
+_DLL_HANDLES = []
+
+
+def _register_cuda_dlls():
+    """Expose venv-bundled nvidia/*/bin DLLs (cuBLAS/cuDNN) on Windows."""
+    if os.name != "nt":
+        return
+    roots = []
+    for raw in (*(site.getsitepackages() if hasattr(site, "getsitepackages") else ()),
+                str(Path(sys.prefix) / "Lib" / "site-packages")):
+        p = Path(raw)
+        if p.is_dir() and p not in roots:
+            roots.append(p)
+    added = []
+    existing = os.environ.get("PATH", "").split(os.pathsep)
+    existing_lower = {entry.lower() for entry in existing if entry}
+    for root in roots:
+        nvidia = root / "nvidia"
+        if not nvidia.is_dir():
+            continue
+        for bin_dir in sorted(nvidia.glob("*/bin")):
+            if not bin_dir.is_dir():
+                continue
+            text = str(bin_dir)
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    _DLL_HANDLES.append(os.add_dll_directory(text))
+                except OSError:
+                    pass
+            if text.lower() not in existing_lower:
+                added.append(text)
+                existing_lower.add(text.lower())
+    if added:
+        os.environ["PATH"] = os.pathsep.join(added + existing)
 
 
 def transcribe(file, *, cancel=None, timeout=7200, language=None, python=None, model=None):
@@ -28,6 +66,7 @@ def transcribe(file, *, cancel=None, timeout=7200, language=None, python=None, m
 
 
 def recognize(file, request):
+    _register_cuda_dlls()
     from faster_whisper import WhisperModel
     model = Path(request["model"])
     if not (model / "model.bin").is_file():

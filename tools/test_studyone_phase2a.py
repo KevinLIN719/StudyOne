@@ -415,7 +415,10 @@ class Phase2A(unittest.TestCase):
                 self.wait_for_ingest(manager)
         self.assertEqual(manager.status(self.track, "active")["status"], "cancelled")
         where = self.track.lecture("interrupted") / "manifest.json"
-        atomic_json(where, {"status": "running"})
+        # The Phase 2A writer has always persisted inputs and a checkpoint key.
+        atomic_json(where, {"track_id": self.track.track_id, "lec_id": "interrupted", "title": "Stack",
+                            "status": "running", "inputs": {**queue_input, "lec_id": "interrupted"},
+                            "checkpoint_key": "a" * 64})
         ingest.CourseIngestManager(self.context)
         self.assertEqual(media.read_json(where)["status"], "interrupted")
         temporary = self.track.uploads / ".m1a-upload-test"

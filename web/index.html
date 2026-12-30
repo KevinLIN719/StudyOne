@@ -1,40 +1,44 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-space="home">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>StudyOne · 本地 AI 学习平台</title>
+  <link rel="stylesheet" href="/tokens.css">
   <link rel="stylesheet" href="/studyone-shell.css">
   <link rel="stylesheet" href="/settings-center.css">
   <link rel="stylesheet" href="/studyone-home.css">
 </head>
-<body>
+<body data-space="home">
   <div id="s1-shell-root"></div>
 
   <main class="s1-home">
     <section class="s1-hero">
-      <div class="s1-hero-copy">
+      <a class="s1-continue" id="s1-continue" hidden></a>
+      <div class="s1-hero-copy" id="s1-hero-copy">
         <h1>选择学习工作区</h1>
         <p class="s1-hero-desc">文献阅读、技术书籍、课程与知识学习三区存储、笔记与后台任务彼此独立。</p>
       </div>
       <aside class="s1-health-strip" aria-label="模型通道状态">
         <div class="s1-health-inline">
           <span class="s1-health-pair"><span class="s1-muted">文本</span><span class="s1-pill" id="s1-health-text">读取中…</span></span>
+          <span class="s1-health-tail">
           <span class="s1-health-pair"><span class="s1-muted">视觉</span><span class="s1-pill" id="s1-health-vision">读取中…</span></span>
-          <button type="button" class="s1-btn" id="s1-hero-settings">配置模型</button>
           <details class="s1-rev-details">
             <summary class="s1-muted">诊断</summary>
             <span class="s1-muted" id="s1-health-rev">配置版本 —</span>
           </details>
+          </span>
+          <button type="button" class="s1-btn s1-btn-outline" id="s1-hero-settings" hidden>配置模型</button>
         </div>
       </aside>
     </section>
 
     <section class="s1-grid" aria-label="三个平级学习工作区">
-      <article class="s1-card s1-card-literature" data-workspace-card="literature">
+      <article class="s1-card s1-card-literature" data-workspace-card="literature" data-space="lit">
         <div>
           <div class="s1-card-head">
-            <h2 class="s1-card-title"><span class="s1-dot s1-dot-literature" aria-hidden="true"></span>文献阅读</h2>
+            <h2 class="s1-card-title">文献阅读</h2>
           </div>
           <p class="s1-card-sub">原页版式与段落热区、主张核验、表格与公式解读、复现评估及跨论文对比。</p>
           <div class="s1-metrics" id="s1-metrics-literature">
@@ -45,14 +49,13 @@
         </div>
         <div class="s1-card-actions">
           <a class="s1-btn s1-btn-primary" href="/literature">进入文献阅读</a>
-          <button type="button" class="s1-btn" data-import-legacy="literature">从旧库复制</button>
         </div>
       </article>
 
-      <article class="s1-card s1-card-books" data-workspace-card="books">
+      <article class="s1-card s1-card-books" data-workspace-card="books" data-space="book">
         <div>
           <div class="s1-card-head">
-            <h2 class="s1-card-title"><span class="s1-dot s1-dot-books" aria-hidden="true"></span>技术书籍</h2>
+            <h2 class="s1-card-title">技术书籍</h2>
           </div>
           <p class="s1-card-sub">章节目录树、章首摘录、持久化章节进度、书签、表格公式定位与推导笔记。</p>
           <div class="s1-metrics" id="s1-metrics-books">
@@ -63,14 +66,13 @@
         </div>
         <div class="s1-card-actions">
           <a class="s1-btn s1-btn-primary" href="/books">进入技术书籍</a>
-          <button type="button" class="s1-btn" data-import-legacy="books">从旧库复制</button>
         </div>
       </article>
 
-      <article class="s1-card s1-card-code" data-workspace-card="code">
+      <article class="s1-card s1-card-code" data-workspace-card="code" data-space="code">
         <div>
           <div class="s1-card-head">
-            <h2 class="s1-card-title"><span class="s1-dot s1-dot-code" aria-hidden="true"></span>课程与知识学习</h2>
+            <h2 class="s1-card-title">课程与知识学习</h2>
           </div>
           <p class="s1-card-sub">课程录像、逐字稿与课件导入及代码讲练：自动暂停练题、课件对照与技能树。</p>
           <div class="s1-metrics" id="s1-metrics-code">
@@ -90,7 +92,16 @@
         <h2>发现旧版书库（只读）</h2>
         <p id="s1-legacy-copy"></p>
       </div>
-      <button type="button" class="s1-btn" id="s1-legacy-open">浏览并按需复制导入</button>
+      <div class="s1-legacy-banner-actions">
+        <label class="s1-legacy-target-label">
+          <span class="s1-muted">导入至</span>
+          <select id="s1-legacy-banner-target" class="s1-theme-select" aria-label="选择导入目标工作区">
+            <option value="literature">文献阅读</option>
+            <option value="books">技术书籍</option>
+          </select>
+        </label>
+        <button type="button" class="s1-btn s1-btn-outline" id="s1-legacy-open">浏览并按需复制导入</button>
+      </div>
     </section>
 
     <footer class="s1-footer">

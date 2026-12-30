@@ -98,20 +98,46 @@
     );
     const elapsedSec = startedAt > 0 ? Math.max(0, Math.round(Date.now() / 1000 - startedAt)) : 0;
 
-    let pct = total > 0 ? Math.round((completed / total) * 85) : 0;
+    let pct = 0;
     if (isDone) {
       pct = 100;
+    } else if (stage === 'transcribe') {
+      // Advance smoothly 5% -> 20% during local GPU transcription so users see active progress.
+      pct = Math.min(20, 5 + Math.floor(elapsedSec / 25));
+    } else if (stage === 'prepare') {
+      pct = 22;
+    } else if (stage === 'pass_a') {
+      pct = total > 0 ? Math.round(25 + (completed / total) * 55) : 25;
+    } else if (stage === 'pass_b') {
+      const doneB = stageProg && stageProg.total > 0 ? (stageProg.done / stageProg.total) : 0;
+      pct = Math.min(88, Math.round(82 + doneB * 6));
     } else if (stage === 'pass_c_outline' || stage === 'pass_c') {
-      pct = Math.max(pct, 88);
-    } else if (stage === 'pass_c_exercises' && stageProg && stageProg.total > 0) {
-      pct = Math.min(99, 90 + Math.round((stageProg.done / stageProg.total) * 9));
+      pct = 90;
+    } else if (stage === 'pass_c_exercises') {
+      const doneC = stageProg && stageProg.total > 0 ? (stageProg.done / stageProg.total) : 0;
+      pct = Math.min(99, 91 + Math.round(doneC * 8));
+    } else if (total > 0) {
+      pct = Math.round(25 + (completed / total) * 55);
     }
 
+    const stageStep = {
+      transcribe: '阶段 1/4',
+      prepare: '阶段 1/4',
+      pass_a: '阶段 2/4',
+      pass_b: '阶段 3/4',
+      pass_c: '阶段 4/4',
+      pass_c_outline: '阶段 4/4',
+      pass_c_exercises: '阶段 4/4',
+    }[stage] || '';
     let stageLabel = pip.stage_label || '';
     if (!stageLabel) {
-      if (stage === 'prepare') stageLabel = '正在解析材料';
-      else if (stage === 'pass_a') stageLabel = `已完成 ${pct}%`;
-      else if (stage === 'pass_c_outline' || stage === 'pass_c') stageLabel = '正在编排知识框架大纲';
+      if (stage === 'transcribe') stageLabel = '正在使用本机 GPU 转录视频';
+      else if (stage === 'prepare') stageLabel = '正在解析课件与逐字稿';
+      else if (stage === 'pass_a') stageLabel = total > 0 ? `正在分窗提取知识点（${completed}/${total}）` : `已完成 ${pct}%`;
+      else if (stage === 'pass_b') {
+        const sub = stageProg && stageProg.total > 0 ? `（${stageProg.done}/${stageProg.total}）` : '';
+        stageLabel = `正在进行关键帧视觉核对${sub}`;
+      } else if (stage === 'pass_c_outline' || stage === 'pass_c') stageLabel = '正在编排知识框架大纲';
       else if (stage === 'pass_c_exercises') {
         const sub = stageProg && stageProg.total > 0 ? `（${stageProg.done}/${stageProg.total}）` : '';
         stageLabel = `正在生成练习题${sub}`;
@@ -126,6 +152,7 @@
       failed,
       activeWindow,
       stage,
+      stageStep,
       stageLabel,
       stageProg,
       isPassC,
@@ -186,12 +213,14 @@
     let newTrackOpen = false;
     let viewEpoch = 0;
     let trackLoadSeq = 0;
+    let quickBatchSeq = 0;
     let submitting = false;
     let channelInfo = null;
     let channelError = '';
 
     const sourceContext = () => ({ trackId, epoch: viewEpoch });
-    const isCurrentSource = source => source.trackId === trackId && source.epoch === viewEpoch;
+    const isCurrentSource = source => source.trackId === trackId && source.epoch === viewEpoch
+      && (source.quickBatch === undefined || source.quickBatch === quickBatchSeq);
 
     function resetReceiptView() {
       viewEpoch += 1;
@@ -225,7 +254,137 @@
       renderChannelDisclosure();
     }
 
+    let tmState = {
+      shareUrl: '',
+      directMediaUrl: '',
+      directTitle: '',
+      saveDir: 'D:\\CityU',
+      authorizedRoots: [],
+      browserAvailable: true,
+      sessionActive: false,
+      pageTitle: '',
+      filter: '',
+      renameTemplate: 'Lecture {n} - {title}',
+      transcriptMode: 'auto_gpu',
+      items: [], // [{ id, title, duration, date, share_url, video_url, video_view, has_transcript, selected, customName }]
+      scanning: false,
+      opening: false,
+      closing: false,
+      statusLoaded: false,
+    };
+
+    function sanitizeTmFilename(name) {
+      const cleaned = String(name || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim();
+      return cleaned || 'Lecture';
+    }
+
+    function applyTmRenameTemplate() {
+      let seq = 1;
+      for (const item of tmState.items) {
+        if (!item.selected) continue;
+        const n = String(seq).padStart(2, '0');
+        const rendered = String(tmState.renameTemplate || 'Lecture {n} - {title}')
+          .replace(/\{n\}/g, n)
+          .replace(/\{title\}/g, item.title || `录制${n}`);
+        item.customName = sanitizeTmFilename(rendered);
+        seq += 1;
+      }
+    }
+
+    async function loadTmStatus() {
+      try {
+        const res = await apiJson('/api/workspaces/code/tencent-meeting/status');
+        tmState.browserAvailable = res.browser_available !== false;
+        tmState.sessionActive = Boolean(res.session_active);
+        if (res.default_save_dir && (!tmState.statusLoaded || !tmState.saveDir)) {
+          tmState.saveDir = String(res.default_save_dir);
+        }
+        tmState.authorizedRoots = Array.isArray(res.authorized_roots) ? res.authorized_roots : [];
+        tmState.statusLoaded = true;
+      } catch { /* fallback to default D:\CityU */ }
+    }
+
+    function renderTencentMeetingPanel() {
+      const kw = String(tmState.filter || '').trim().toLowerCase();
+      const visibleItems = tmState.items.filter(it => !kw || String(it.title || '').toLowerCase().includes(kw) || String(it.customName || '').toLowerCase().includes(kw));
+      const selectedCount = tmState.items.filter(it => it.selected).length;
+      const listHtml = tmState.items.length
+        ? visibleItems.map(it => {
+          const viewLabel = it.video_view === 'screen' ? '共享屏幕' : it.video_view === 'speaker' ? '仅说话人' : '';
+          const meta = [it.duration, it.date, viewLabel, it.has_transcript ? '含云转写' : ''].filter(Boolean).join(' · ');
+          return `
+            <div class="s1-tm-row" data-tm-row="${esc(it.id)}" style="display:flex;flex-direction:column;gap:4px;padding:6px 0;border-bottom:1px solid var(--s1-line,#e5e7eb)">
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                <input type="checkbox" data-tm-check="${esc(it.id)}"${it.selected ? ' checked' : ''}>
+                <strong style="font-size:13px">${esc(it.title || it.id)}</strong>
+                ${meta ? `<span class="s1-muted" style="font-size:12px">${esc(meta)}</span>` : ''}
+              </label>
+              <input type="text" data-tm-rename="${esc(it.id)}" value="${esc(it.customName || it.title || '')}" placeholder="重命名后的讲次名称（自动保存为同名 .mp4）" style="font-size:12.5px">
+            </div>`;
+        }).join('') || '<p class="s1-muted">没有匹配该关键词的录制条目</p>'
+        : '<p class="s1-muted">点击「打开登录窗口」扫码登录后，再点击「扫描录制列表」挑选要抓取的录制。</p>';
+
+      return `
+        <div class="s1-ingest-assets s1-tm-import-panel">
+          <div class="s1-asset-slot">
+            <label class="s1-field-col">
+              <span>腾讯会议分享链接 *</span>
+              <input type="url" id="s1-tm-url" placeholder="https://meeting.tencent.com/cw/..." value="${esc(tmState.shareUrl)}">
+            </label>
+            <label class="s1-field-col" style="margin-top:8px">
+              <span>视频存放目录（默认 D:\\CityU，可自行调整）</span>
+              <input type="text" id="s1-tm-save-dir" value="${esc(tmState.saveDir)}" placeholder="D:\\CityU">
+            </label>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;align-items:center">
+              <button type="button" class="s1-btn s1-btn-sm s1-btn-outline" id="s1-tm-open-btn"${tmState.opening || !tmState.browserAvailable ? ' disabled' : ''}>${tmState.opening ? '正在打开…' : '1. 打开登录窗口'}</button>
+              <button type="button" class="s1-btn s1-btn-sm s1-btn-outline" id="s1-tm-scan-btn"${tmState.scanning ? ' disabled' : ''}>${tmState.scanning ? '扫描中…' : '2. 扫描录制列表'}</button>
+              <button type="button" class="s1-btn s1-btn-sm s1-btn-outline" id="s1-tm-close-btn"${tmState.sessionActive ? '' : ' hidden'}${tmState.closing ? ' disabled' : ''}>${tmState.closing ? '正在关闭…' : '关闭登录窗口'}</button>
+              <span class="s1-muted" style="font-size:12px">${!tmState.browserAvailable ? '本机未检测到 Edge/Chrome，无法打开登录窗口' : (tmState.sessionActive ? '登录窗口已开启（仅本人扫码，不保存密码）' : '零密码存储，由你本人扫码登录')}</span>
+            </div>
+          </div>
+
+          <div class="s1-asset-slot">
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px">
+              <input type="search" id="s1-tm-filter" value="${esc(tmState.filter)}" placeholder="按录制名称筛选" style="flex:1;min-width:140px">
+              <input type="text" id="s1-tm-rename-tpl" value="${esc(tmState.renameTemplate)}" placeholder="命名模板，如 Lecture {n} - {title}" style="flex:1;min-width:160px">
+              <button type="button" class="s1-btn s1-btn-sm s1-btn-outline" id="s1-tm-apply-tpl">应用命名</button>
+            </div>
+            <div class="s1-muted" style="font-size:12px;margin-bottom:4px">${tmState.pageTitle ? `${esc(tmState.pageTitle)} · ` : ''}已扫描 ${tmState.items.length} 条 · 已勾选 ${selectedCount} 条</div>
+            <div id="s1-tm-list" style="max-height:220px;overflow:auto">${listHtml}</div>
+          </div>
+
+          <div class="s1-asset-slot">
+            <details class="s1-tm-direct-details"${tmState.directMediaUrl ? ' open' : ''}>
+              <summary style="cursor:pointer;font-size:13px">或直接粘贴播放器 MP4 地址（可选，如 <code>*_screen.mp4?token=...</code>）</summary>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+                <label class="s1-field-col">
+                  <span>播放器 MP4 完整地址（仅本地一次性下载，不保存 token）</span>
+                  <input type="url" id="s1-tm-direct-url" value="${esc(tmState.directMediaUrl)}" placeholder="https://..._screen.mp4?token=...">
+                </label>
+                <label class="s1-field-col">
+                  <span>讲次名称（可选，留空自动使用视频文件名）</span>
+                  <input type="text" id="s1-tm-direct-title" value="${esc(tmState.directTitle)}" placeholder="如 Lecture 01 - 课程主题">
+                </label>
+              </div>
+            </details>
+          </div>
+
+          <div class="s1-asset-slot">
+            <label class="s1-field-col">
+              <span>转写与处理流水线</span>
+              <select id="s1-tm-transcript-mode">
+                <option value="auto_gpu"${tmState.transcriptMode === 'auto_gpu' ? ' selected' : ''}>下载视频并接入本机 GPU 自动转写流水线</option>
+                <option value="prefer_cloud_transcript"${tmState.transcriptMode === 'prefer_cloud_transcript' ? ' selected' : ''}>优先复用腾讯会议云转写（无则回退 GPU 转写）</option>
+              </select>
+            </label>
+          </div>
+          ${renderAssetSlot('pdf', '配套课件 PDF（可选）', false)}
+        </div>
+      `;
+    }
+
     function usesLocalVision() {
+      if (formDraft.mode === 'tencent_meeting') return Boolean(formDraft.enablePassB);
       return formDraft.mode !== 'youtube' && formDraft.mode !== 'slides_only'
         && Boolean(selectedAssets.video) && formDraft.enablePassB;
     }
@@ -278,10 +437,16 @@
     let slotReqSeq = 0;
     let escBound = false;
 
-    function rememberSlotDir(kind, dirPath) {
-      if (!dirPath) return;
-      lastSlotDirByKind[kind] = dirPath;
-      saveRememberedDirs(trackId, lastSlotDirByKind);
+    function rememberSlotDir(kind, dirPath, forTrackId = trackId) {
+      if (!dirPath || !forTrackId) return;
+      if (forTrackId === trackId) {
+        lastSlotDirByKind[kind] = dirPath;
+        saveRememberedDirs(forTrackId, lastSlotDirByKind);
+      } else {
+        const dirs = loadRememberedDirs(forTrackId);
+        dirs[kind] = dirPath;
+        saveRememberedDirs(forTrackId, dirs);
+      }
     }
 
     function setDraftFramework(lid, fw) {
@@ -289,12 +454,15 @@
         draftLecId = '';
         draftFramework = null;
         draftKey = '';
+        publishStageId = 'stage-1';
         selectedDraftNodeIds = new Set();
         return;
       }
       const nextKey = `${lid}:${fw.draft_version || ''}`;
+      const rec = fw.stage_recommendation || {};
       draftLecId = lid;
       draftFramework = fw;
+      publishStageId = String(rec.stage_id || fw.recommended_stage_id || 'stage-1').trim() || 'stage-1';
       if (nextKey !== draftKey) {
         draftKey = nextKey;
         const nodes = Array.isArray(fw.nodes) ? fw.nodes : [];
@@ -311,6 +479,10 @@
         global.clearInterval(tickTimer);
       }
       tickTimer = null;
+    }
+
+    function notifyQueueState() {
+      callbacks.onQueueState?.({visible: Boolean(modalEl && !modalEl.hidden), active: hasAnyActiveJob()});
     }
 
     function hasAnyActiveJob() {
@@ -752,7 +924,9 @@
 
     async function linkLocalAsset(kind, rawPath, opts = {}) {
       const clean = String(rawPath || '').trim();
-      if (!trackId) {
+      const source = opts.source || sourceContext();
+      if (!isCurrentSource(source)) return null;
+      if (!source.trackId) {
         const msg = '请先新建或选择课程空间后再选择文件';
         setSlotError(kind, msg);
         return setNote(msg, 's1-status-bad');
@@ -762,21 +936,26 @@
         setSlotError(kind, msg);
         return setNote(msg, 's1-status-bad');
       }
-      captureFormFromDom();
-      setNote('正在读取文件…');
+      if (!opts.skipCapture) captureFormFromDom();
+      if (!opts.silent) setNote('正在读取文件…');
       try {
-        const asset = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/assets/link`, {
+        const asset = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(source.trackId)}/assets/link`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path: clean, kind }),
         });
-        selectedAssets[kind] = asset.asset_id;
-        setSlotError(kind, '');
-        if (!formDraft.title && kind === 'pdf' && asset.display_name) {
-          formDraft.title = String(asset.display_name).replace(/\.[^.]+$/, '');
+        if (!isCurrentSource(source)) return null;
+        if (opts.applySelection !== false) {
+          selectedAssets[kind] = asset.asset_id;
+          setSlotError(kind, '');
+          if (!formDraft.title && kind === 'pdf' && asset.display_name) {
+            formDraft.title = String(asset.display_name).replace(/\.[^.]+$/, '');
+          }
         }
-        rememberSlotDir(kind, parentDirOf(clean));
-        if (!opts.skipReload) await loadTrackData(trackId);
+        rememberSlotDir(kind, parentDirOf(clean), source.trackId);
+        if (!opts.skipReload) {
+          if (await loadTrackData(source.trackId) === false || !isCurrentSource(source)) return null;
+        }
         if (!opts.silent) {
           if (slotPicker.kind === kind) slotPicker.kind = null;
           setNote(`已选定 ${asset.display_name}`, 's1-status-ok');
@@ -784,6 +963,7 @@
         }
         return asset;
       } catch (err) {
+        if (!isCurrentSource(source)) return null;
         const needAuth = err.code === 'asset_root_required' || err.code === 'asset_root_revoked';
         const actionable = needAuth
           ? '这个文件夹没有授权。添加授权目录后再选择'
@@ -801,24 +981,43 @@
         return null;
       }
       captureFormFromDom();
+      const source = { ...sourceContext(), quickBatch: ++quickBatchSeq };
+      clearAllSlotErrors();
       setNote(`正在填入 ${item.title}…`);
+      const batchOpts = { skipReload: true, silent: true, skipCapture: true, applySelection: false, source };
+
       const pdfAsset = item.pdf_path
-        ? await linkLocalAsset('pdf', item.pdf_path, { skipReload: true, silent: true })
+        ? await linkLocalAsset('pdf', item.pdf_path, batchOpts)
         : null;
-      if (!pdfAsset) return null;
+      if (!isCurrentSource(source) || !pdfAsset) return null;
+
       const trAsset = item.transcript_path
-        ? await linkLocalAsset('transcript', item.transcript_path, { skipReload: true, silent: true })
+        ? await linkLocalAsset('transcript', item.transcript_path, batchOpts)
         : null;
-      if (item.transcript_path && !trAsset) return null;
+      if (!isCurrentSource(source) || (item.transcript_path && !trAsset)) return null;
+
       let vidAsset = null;
+      let videoError = '';
       if (item.video_path) {
-        vidAsset = await linkLocalAsset('video', item.video_path, { skipReload: true, silent: true });
+        vidAsset = await linkLocalAsset('video', item.video_path, batchOpts);
+        if (!isCurrentSource(source)) return null;
+        if (!vidAsset) videoError = slotErrors.video || '录像关联失败，请重新选择录像，或确认仅使用课件与逐字稿继续。';
       }
-      await loadTrackData(trackId);
+
+      if (await loadTrackData(source.trackId) === false || !isCurrentSource(source)) return null;
+
+      // Atomically replace all asset slots so unmatched slots (e.g. a second lecture without video) never retain stale assets
+      selectedAssets = {
+        pdf: pdfAsset.asset_id || '',
+        transcript: trAsset ? (trAsset.asset_id || '') : '',
+        video: vidAsset ? (vidAsset.asset_id || '') : '',
+      };
+      clearAllSlotErrors();
+      if (videoError) setSlotError('video', videoError);
       if (item.title) formDraft.title = item.title;
       formDraft.mode = trAsset ? 'transcript_slides' : 'slides_only';
       slotPicker.kind = null;
-      setNote(`已填入「${item.title}」`, 's1-status-ok');
+      setNote(videoError ? `课件已填入，但录像关联失败。请重新选择录像，或确认仅使用课件与逐字稿继续。` : `已填入「${item.title}」`, videoError ? 's1-status-bad' : 's1-status-ok');
       render();
       return { pdf: pdfAsset, transcript: trAsset, video: vidAsset };
     }
@@ -831,23 +1030,26 @@
       }
       if (!file) return null;
       captureFormFromDom();
+      const source = sourceContext();
       setNote(`上传中：${file.name}…`);
       try {
-        const asset = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/assets/upload`, {
+        const asset = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(source.trackId)}/assets/upload`, {
           method: 'POST',
           headers: buildUploadHeaders(kind, file.name),
           body: file,
         });
+        if (!isCurrentSource(source)) return null;
         selectedAssets[kind] = asset.asset_id;
         setSlotError(kind, '');
         if (!formDraft.title && kind === 'pdf' && asset.display_name) {
           formDraft.title = String(asset.display_name).replace(/\.[^.]+$/, '');
         }
-        await loadTrackData(trackId);
+        if (await loadTrackData(source.trackId) === false || !isCurrentSource(source)) return null;
         setNote(`已上传 ${asset.display_name}`, 's1-status-ok');
         render();
         return asset;
       } catch (err) {
+        if (!isCurrentSource(source)) return null;
         const msg = `上传失败（${err.message || err}）。请检查文件格式与大小后重试`;
         setSlotError(kind, msg);
         setNote(msg, 's1-status-bad');
@@ -971,6 +1173,7 @@
       }
       setNote('');
       renderProgressOnly();
+      notifyQueueState();
       return currentStatus;
     }
 
@@ -1054,6 +1257,7 @@
     async function publishFramework(stageId, selectedNodeIds) {
       const targetLecId = draftLecId || currentLecId;
       if (!trackId || !targetLecId || !draftFramework) return null;
+      const source = sourceContext();
       const keepSet = new Set(selectedNodeIds);
       const allDraftIds = new Set((draftFramework.nodes || []).map(n => n.node_id));
       const nodes = (draftFramework.nodes || []).filter(n => keepSet.has(n.node_id));
@@ -1063,7 +1267,7 @@
         keepSet.has(e.to) && (keepSet.has(e.from) || !allDraftIds.has(e.from))
       );
       const rec = draftFramework.stage_recommendation || {};
-      const finalStageId = String(rec.stage_id || draftFramework.recommended_stage_id || stageId || 'stage-1').trim() || 'stage-1';
+      const finalStageId = String(rec.stage_id || draftFramework.recommended_stage_id || stageId || publishStageId || 'stage-1').trim() || 'stage-1';
       const bodyPayload = {
         expected_draft_version: draftFramework.draft_version,
         stage_id: finalStageId,
@@ -1076,18 +1280,19 @@
       if (rec.stage_reason || draftFramework.stage_reason) {
         bodyPayload.stage_reason = rec.stage_reason || draftFramework.stage_reason;
       }
-      const res = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/lectures/${encodeURIComponent(targetLecId)}/confirm-framework`, {
+      const res = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(source.trackId)}/lectures/${encodeURIComponent(targetLecId)}/confirm-framework`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(bodyPayload),
       });
+      if (!isCurrentSource(source)) return res;
       trackedStatuses.delete(targetLecId);
       setDraftFramework('', null);
-      publishedResult = { trackId, lecId: targetLecId, res };
+      publishedResult = { trackId: source.trackId, lecId: targetLecId, res };
       draftKey = `published:${targetLecId}`;
-      await loadTrackData(trackId);
-      await callbacks.onPublished?.(trackId, targetLecId, res);
-      renderProgressOnly(true);
+      if (await loadTrackData(source.trackId) === false || !isCurrentSource(source)) return res;
+      await callbacks.onPublished?.(source.trackId, targetLecId, res);
+      if (isCurrentSource(source)) renderProgressOnly(true);
       return res;
     }
 
@@ -1287,8 +1492,14 @@
 
     function renderAssetSlot(kind, label, required) {
       const list = assets.filter(a => a.kind === kind);
-      const pickedAsset = list.find(a => a.asset_id === selectedAssets[kind]) || null;
-      const options = [`<option value="">未选择</option>`].concat(
+      const allowAutoPdf = kind === 'pdf' && formDraft.mode !== 'slides_only' && list.length > 0;
+      const isAutoPdf = allowAutoPdf && selectedAssets.pdf === 'auto';
+      const pickedAsset = isAutoPdf ? null : (list.find(a => a.asset_id === selectedAssets[kind]) || null);
+      const baseOptions = [`<option value="">未选择</option>`];
+      if (allowAutoPdf) {
+        baseOptions.push(`<option value="auto"${isAutoPdf ? ' selected' : ''}>自动从全部 PDF 课件库匹配（共 ${list.length} 份）</option>`);
+      }
+      const options = baseOptions.concat(
         list.map(a => `<option value="${esc(a.asset_id)}"${selectedAssets[kind] === a.asset_id ? ' selected' : ''}>${esc(a.display_name)}</option>`)
       ).join('');
       const pickerOpen = slotPicker.kind === kind;
@@ -1297,18 +1508,21 @@
       const existingSelectHtml = list.length
         ? `<label class="s1-asset-existing"><span class="s1-muted">已导入的文件</span><select data-asset-pick="${kind}">${options}</select></label>`
         : `<select data-asset-pick="${kind}" hidden><option value="">未选择</option></select>`;
+      const pickedBadge = isAutoPdf
+        ? `<span class="s1-asset-picked-name">已选：自动匹配本课程全部 PDF（${list.length} 份）</span>`
+        : (pickedAsset ? `<span class="s1-asset-picked-name">已选：${esc(pickedAsset.display_name)}</span>` : '');
       return `
         <div class="s1-asset-slot" data-slot="${kind}">
           <div class="s1-asset-slot-head">
             <div>
               <strong>${esc(label)}${required ? ' *' : ''}</strong>
-              ${pickedAsset ? `<span class="s1-asset-picked-name">已选：${esc(pickedAsset.display_name)}</span>` : ''}
+              ${pickedBadge}
             </div>
             <div class="s1-asset-slot-head-actions">
               ${existingSelectHtml}
               <button type="button" class="s1-btn s1-btn-sm s1-btn-outline" data-asset-browse="${kind}">${pickerOpen ? '收起目录' : '选择文件'}</button>
               <label class="s1-text-link s1-upload-lbl">
-                从电脑上传<input type="file" data-asset-file="${kind}" hidden>
+                从电脑上传<input type="file" data-asset-file="${kind}"${kind === 'pdf' ? ' accept=".pdf" multiple' : ''} hidden>
               </label>
               <button type="button" class="s1-text-link" data-toggle-path="${kind}">粘贴路径</button>
             </div>
@@ -1356,12 +1570,21 @@
         stageText = '排队等待前序讲次完成';
       } else if (st.status === 'cancelled') {
         stageText = '已取消';
+      } else if (info.stage === 'transcribe') {
+        stageText = `阶段 1/4 · 正在使用本机 GPU 转录视频（总进度 ${info.pct}%）`;
       } else if (info.stage === 'prepare') {
-        stageText = '正在解析材料';
+        stageText = `阶段 1/4 · 正在解析课件与逐字稿（总进度 ${info.pct}%）`;
+      } else if (info.stage === 'pass_a') {
+        stageText = info.total > 0
+          ? `阶段 2/4 · 分窗提取知识点（${info.completed}/${info.total}，总进度 ${info.pct}%）`
+          : `阶段 2/4 · 分窗提取知识点（总进度 ${info.pct}%）`;
+      } else if (info.stage === 'pass_b') {
+        const sub = info.stageProg && info.stageProg.total > 0 ? `${info.stageProg.done}/${info.stageProg.total}，` : '';
+        stageText = `阶段 3/4 · 关键帧视觉核对（${sub}总进度 ${info.pct}%）`;
       } else if (info.stage === 'pass_c_outline' || info.stage === 'pass_c') {
-        stageText = '正在编排知识框架大纲';
+        stageText = `阶段 4/4 · 正在编排知识框架大纲（总进度 ${info.pct}%）`;
       } else if (info.stage === 'pass_c_exercises') {
-        stageText = info.stageLabel || '正在生成练习题';
+        stageText = `阶段 4/4 · ${info.stageLabel || '正在生成练习题'}（总进度 ${info.pct}%）`;
       }
 
       const errorBox = st.status === 'failed'
@@ -1434,7 +1657,6 @@
         <div class="s1-draft-preview">
           <div class="s1-draft-head">
             <strong>${esc(draftTitle)}知识框架预览（已选 <span id="s1-draft-selected-count">${selectedCount}</span> / ${nodes.length} 个知识点）</strong>
-            <input type="hidden" id="s1-publish-stage" value="${esc(stageId)}">
           </div>
           <div class="s1-draft-stage-box">
             <div class="s1-draft-stage-head">
@@ -1497,9 +1719,6 @@
           }
         });
       });
-      container.querySelector?.('#s1-publish-stage')?.addEventListener('input', e => {
-        publishStageId = e.target.value;
-      });
       container.querySelectorAll?.('[data-pub-node]').forEach(cb => {
         cb.addEventListener('change', () => {
           const nid = cb.dataset.pubNode;
@@ -1510,12 +1729,12 @@
         });
       });
       container.querySelector?.('#s1-publish-confirm')?.addEventListener('click', async () => {
-        const stageId = container.querySelector?.('#s1-publish-stage')?.value || publishStageId || 'stage-1';
+        if (!isCurrentSource(source)) return;
         const checked = Array.from(selectedDraftNodeIds);
         try {
-          await publishFramework(stageId, checked);
+          await publishFramework(publishStageId || 'stage-1', checked);
         } catch (err) {
-          setNote('发布失败：' + (err.message || err), 's1-status-bad');
+          if (isCurrentSource(source)) setNote('发布失败：' + (err.message || err), 's1-status-bad');
         }
       });
       container.querySelector?.('#s1-ingest-start-learning')?.addEventListener('click', async () => {
@@ -1595,6 +1814,7 @@
               <div style="display:flex;gap:6px">
                 ${isPublished ? `<button type="button" class="s1-btn s1-btn-sm ${hasNewerDraft ? 's1-btn-outline' : 's1-btn-primary'}" data-m-learn="${esc(l.lec_id)}">开始学习</button>` : ''}
                 ${hasNewerDraft ? `<button type="button" class="s1-btn s1-btn-sm s1-btn-primary" data-m-preview="${esc(l.lec_id)}">预览并发布</button>` : ''}
+                <button type="button" class="s1-btn s1-btn-sm s1-btn-outline" data-m-rename-lec="${esc(l.lec_id)}" data-m-rename-title="${esc(l.title || '')}">重命名</button>
                 ${canRegenEx ? `<button type="button" class="s1-btn s1-btn-sm s1-btn-outline" data-m-regen-ex="${esc(l.lec_id)}">重出练习</button>` : ''}
                 ${canRetry ? `<button type="button" class="s1-btn s1-btn-sm s1-btn-outline" data-m-retry="${esc(l.lec_id)}">断点重试</button>` : ''}
               </div>
@@ -1602,12 +1822,34 @@
           }).join('')
           : '<p class="s1-muted">暂无已导入讲次</p>';
 
-        const assetRows = assets.length
-          ? assets.map(a => `
-            <div class="s1-manage-row">
-              <span>${esc(a.display_name)} <small class="s1-muted">${esc(a.kind)}</small></span>
+        const kindGroups = [
+          { kind: 'pdf', label: 'PDF 课件' },
+          { kind: 'video', label: '视频录像' },
+          { kind: 'transcript', label: '逐字稿 / 字幕' },
+        ];
+        const knownKinds = new Set(kindGroups.map(g => g.kind));
+        const extraAssets = assets.filter(a => !knownKinds.has(a.kind));
+        const renderAssetRow = a => `
+          <div class="s1-manage-row">
+            <span>${esc(a.display_name)}${a.page_count ? ` <small class="s1-muted">${esc(a.page_count)} 页</small>` : ''}</span>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="s1-btn s1-btn-sm s1-btn-outline" data-m-rename-asset="${esc(a.asset_id)}" data-m-rename-name="${esc(a.display_name || '')}">重命名</button>
               <button type="button" class="s1-btn s1-btn-sm" data-m-del-asset="${esc(a.asset_id)}">${a.source_type === 'linked' ? '移除引用' : '删除'}</button>
-            </div>`).join('')
+            </div>
+          </div>`;
+        const groupSections = kindGroups
+          .map(g => ({ ...g, items: assets.filter(a => a.kind === g.kind) }))
+          .concat(extraAssets.length ? [{ kind: 'other', label: '其他资产', items: extraAssets }] : [])
+          .filter(g => g.items.length > 0);
+        const assetRows = groupSections.length
+          ? groupSections.map(g => `
+            <details class="s1-manage-group" data-asset-group="${esc(g.kind)}" style="border:1px solid var(--s1-line,#e5e7eb);border-radius:8px;padding:6px 10px;margin-bottom:8px">
+              <summary style="cursor:pointer;font-weight:600;font-size:13px;display:flex;justify-content:space-between;align-items:center">
+                <span>${esc(g.label)}</span>
+                <span class="s1-muted" style="font-weight:400;font-size:12px">${g.items.length} 项</span>
+              </summary>
+              <div style="margin-top:8px">${g.items.map(renderAssetRow).join('')}</div>
+            </details>`).join('')
           : '<p class="s1-muted">暂无资产</p>';
 
         body.innerHTML = `
@@ -1619,41 +1861,52 @@
           </div>
           <h4>已导入讲次</h4>
           <div class="s1-manage-list">${lecRows}</div>
-          <h4 style="margin-top:14px">已登记资产</h4>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px;gap:8px">
+            <h4 style="margin:0">课程课件库与已登记资产</h4>
+            <label class="s1-btn s1-btn-sm s1-btn-outline" style="cursor:pointer">
+              ＋ 批量上传 PDF 课件<input type="file" id="s1-manage-pdf-upload" accept=".pdf" multiple hidden>
+            </label>
+          </div>
           <div class="s1-manage-list">${assetRows}</div>
           <p class="${esc(statusCls)}" id="s1-ingest-note" role="status" aria-live="polite">${esc(statusMsg)}</p>
         `;
+        const manageSource = sourceContext();
         body.querySelector?.('#s1-manage-track')?.addEventListener('change', async e => {
           if (await loadTrackData(e.target.value) === false) return;
           render();
         });
         body.querySelectorAll?.('[data-m-learn]').forEach(btn => {
           btn.addEventListener('click', async () => {
+            if (!isCurrentSource(manageSource)) return;
             const lid = btn.dataset.mLearn;
+            const tid = manageSource.trackId;
             close();
-            await callbacks.onStartLearning?.(trackId, lid);
+            await callbacks.onStartLearning?.(tid, lid);
           });
         });
         body.querySelectorAll?.('[data-m-preview]').forEach(btn => {
           btn.addEventListener('click', async () => {
+            if (!isCurrentSource(manageSource)) return;
             const lid = btn.dataset.mPreview;
             try {
               publishedResult = null;
               setDraftFramework('', null);
               renderedDraftKey = '';
               currentLecId = lid;
-              const fw = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/lectures/${encodeURIComponent(lid)}/framework?draft`);
+              const fw = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(manageSource.trackId)}/lectures/${encodeURIComponent(lid)}/framework?draft`);
+              if (!isCurrentSource(manageSource)) return;
               setDraftFramework(lid, fw);
               activeTab = 'ingest';
               render();
               modalEl?.querySelector?.('#s1-draft-preview-slot')?.scrollIntoView?.({ behavior: 'auto', block: 'start' });
             } catch (err) {
-              setNote('加载草稿失败：' + (err.message || err), 's1-status-bad');
+              if (isCurrentSource(manageSource)) setNote('加载草稿失败：' + (err.message || err), 's1-status-bad');
             }
           });
         });
         body.querySelectorAll?.('[data-m-regen-ex]').forEach(btn => {
           btn.addEventListener('click', async () => {
+            if (!isCurrentSource(manageSource)) return;
             activeTab = 'ingest';
             render();
             await retryIngest(btn.dataset.mRegenEx, { scope: 'exercises' });
@@ -1661,22 +1914,83 @@
         });
         body.querySelectorAll?.('[data-m-retry]').forEach(btn => {
           btn.addEventListener('click', async () => {
+            if (!isCurrentSource(manageSource)) return;
             activeTab = 'ingest';
             render();
             await retryIngest(btn.dataset.mRetry);
           });
         });
+        body.querySelectorAll?.('[data-m-rename-lec]').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            if (!isCurrentSource(manageSource)) return;
+            const lid = btn.dataset.mRenameLec;
+            const current = btn.dataset.mRenameTitle || '';
+            const next = typeof global.prompt === 'function' ? global.prompt('请输入新的讲次名称（不会改动磁盘原文件名）：', current) : null;
+            if (!next || !next.trim() || next.trim() === current || !isCurrentSource(manageSource)) return;
+            try {
+              await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(manageSource.trackId)}/lectures/${encodeURIComponent(lid)}/rename`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ title: next.trim(), rename_video: true }),
+              });
+              if (await loadTrackData(manageSource.trackId) === false || !isCurrentSource(manageSource)) return;
+              setNote(`已重命名为「${next.trim()}」`, 's1-status-ok');
+              render();
+            } catch (err) {
+              if (isCurrentSource(manageSource)) setNote('重命名失败：' + (err.message || err), 's1-status-bad');
+            }
+          });
+        });
+        body.querySelectorAll?.('[data-m-rename-asset]').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            if (!isCurrentSource(manageSource)) return;
+            const aid = btn.dataset.mRenameAsset;
+            const current = btn.dataset.mRenameName || '';
+            const next = typeof global.prompt === 'function' ? global.prompt('请输入新的资产显示名称（不会改动磁盘原文件名）：', current) : null;
+            if (!next || !next.trim() || next.trim() === current || !isCurrentSource(manageSource)) return;
+            try {
+              await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(manageSource.trackId)}/assets/${encodeURIComponent(aid)}/rename`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ display_name: next.trim() }),
+              });
+              if (await loadTrackData(manageSource.trackId) === false || !isCurrentSource(manageSource)) return;
+              setNote(`已将资产显示名更新为「${next.trim()}」`, 's1-status-ok');
+              render();
+            } catch (err) {
+              if (isCurrentSource(manageSource)) setNote('重命名失败：' + (err.message || err), 's1-status-bad');
+            }
+          });
+        });
+        body.querySelector?.('#s1-manage-pdf-upload')?.addEventListener('change', async e => {
+          if (!isCurrentSource(manageSource)) return;
+          const files = [...(e.target.files || [])];
+          if (!files.length) return;
+          setNote(`正在上传 ${files.length} 份 PDF 课件到本课程课件库…`, 's1-muted');
+          let okCount = 0;
+          for (const file of files) {
+            if (!isCurrentSource(manageSource)) return;
+            try {
+              const uploaded = await uploadAssetFile('pdf', file);
+              if (uploaded) okCount += 1;
+            } catch { /* error already shown by uploadAssetFile */ }
+          }
+          if (!isCurrentSource(manageSource)) return;
+          if (okCount) setNote(`已成功上传 ${okCount} / ${files.length} 份 PDF 到课程课件库`, 's1-status-ok');
+          render();
+        });
         body.querySelectorAll?.('[data-m-del-asset]').forEach(btn => {
           btn.addEventListener('click', async () => {
+            if (!isCurrentSource(manageSource)) return;
             try {
-              await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/assets/${encodeURIComponent(btn.dataset.mDelAsset)}`, {
+              await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(manageSource.trackId)}/assets/${encodeURIComponent(btn.dataset.mDelAsset)}`, {
                 method: 'DELETE',
               });
-              await loadTrackData(trackId);
+              if (await loadTrackData(manageSource.trackId) === false || !isCurrentSource(manageSource)) return;
               setNote('已移除', 's1-status-ok');
               render();
             } catch (err) {
-              setNote('删除失败：' + (err.message || err), 's1-status-bad');
+              if (isCurrentSource(manageSource)) setNote('删除失败：' + (err.message || err), 's1-status-bad');
             }
           });
         });
@@ -1703,6 +2017,7 @@
                 <option value="video_slides"${formDraft.mode === 'video_slides' ? ' selected' : ''}>仅本地录像 + 课件（GPU 自动转录）</option>
                 <option value="slides_only"${formDraft.mode === 'slides_only' ? ' selected' : ''}>纯课件 PDF</option>
                 <option value="youtube"${formDraft.mode === 'youtube' ? ' selected' : ''}>YouTube 课程视频</option>
+                <option value="tencent_meeting"${formDraft.mode === 'tencent_meeting' ? ' selected' : ''}>腾讯会议云录屏</option>
               </select>
             </label>
             <label class="s1-field-col" style="grid-column: 1 / -1">
@@ -1730,7 +2045,7 @@
           </div>
         </div>
 
-        ${formDraft.mode === 'youtube' ? `
+        ${formDraft.mode === 'tencent_meeting' ? renderTencentMeetingPanel() : formDraft.mode === 'youtube' ? `
         <div class="s1-ingest-assets s1-yt-import-panel">
           <div class="s1-asset-slot">
             <label class="s1-field-col">
@@ -1820,7 +2135,10 @@
       body.querySelector?.('#s1-ingest-mode')?.addEventListener('change', e => {
         const prevMode = formDraft.mode;
         formDraft.mode = e.target.value;
-        if (prevMode === 'youtube' || formDraft.mode === 'youtube' || prevMode === 'video_slides' || formDraft.mode === 'video_slides') {
+        if (formDraft.mode === 'tencent_meeting' && !tmState.statusLoaded) {
+          void loadTmStatus().then(() => { if (formDraft.mode === 'tencent_meeting') render(); });
+        }
+        if (prevMode === 'youtube' || formDraft.mode === 'youtube' || prevMode === 'tencent_meeting' || formDraft.mode === 'tencent_meeting' || prevMode === 'video_slides' || formDraft.mode === 'video_slides') {
           render();
           return;
         }
@@ -1835,6 +2153,110 @@
       });
       body.querySelector?.('#s1-yt-transcript')?.addEventListener('input', e => {
         formDraft.youtubeTranscript = e.target.value;
+      });
+      body.querySelector?.('#s1-tm-url')?.addEventListener('input', e => {
+        tmState.shareUrl = e.target.value;
+      });
+      body.querySelector?.('#s1-tm-save-dir')?.addEventListener('input', e => {
+        tmState.saveDir = e.target.value;
+      });
+      body.querySelector?.('#s1-tm-direct-url')?.addEventListener('input', e => {
+        tmState.directMediaUrl = e.target.value;
+      });
+      body.querySelector?.('#s1-tm-direct-title')?.addEventListener('input', e => {
+        tmState.directTitle = e.target.value;
+      });
+      body.querySelector?.('#s1-tm-filter')?.addEventListener('input', e => {
+        tmState.filter = e.target.value;
+        render();
+      });
+      body.querySelector?.('#s1-tm-rename-tpl')?.addEventListener('input', e => {
+        tmState.renameTemplate = e.target.value;
+      });
+      body.querySelector?.('#s1-tm-transcript-mode')?.addEventListener('change', e => {
+        tmState.transcriptMode = e.target.value;
+      });
+      body.querySelector?.('#s1-tm-apply-tpl')?.addEventListener('click', () => {
+        applyTmRenameTemplate();
+        render();
+      });
+      body.querySelectorAll?.('[data-tm-check]').forEach(cb => {
+        cb.addEventListener('change', () => {
+          const item = tmState.items.find(it => it.id === cb.dataset.tmCheck);
+          if (item) item.selected = Boolean(cb.checked);
+          render();
+        });
+      });
+      body.querySelectorAll?.('[data-tm-rename]').forEach(inp => {
+        inp.addEventListener('input', () => {
+          const item = tmState.items.find(it => it.id === inp.dataset.tmRename);
+          if (item) item.customName = inp.value;
+        });
+      });
+      body.querySelector?.('#s1-tm-open-btn')?.addEventListener('click', async () => {
+        const url = String(body.querySelector?.('#s1-tm-url')?.value ?? tmState.shareUrl).trim();
+        tmState.shareUrl = url;
+        if (!url) {
+          setNote('请先输入腾讯会议云录制分享链接', 's1-status-bad');
+          return;
+        }
+        tmState.opening = true;
+        render();
+        try {
+          const res = await apiJson('/api/workspaces/code/tencent-meeting/open', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ share_url: url }),
+          });
+          tmState.sessionActive = Boolean(res.session_active);
+          setNote(res.message || '已打开登录窗口，请扫码登录后点击「扫描录制列表」', 's1-status-ok');
+        } catch (err) {
+          setNote('打开登录窗口失败：' + (err.message || err), 's1-status-bad');
+        } finally {
+          tmState.opening = false;
+          render();
+        }
+      });
+      body.querySelector?.('#s1-tm-scan-btn')?.addEventListener('click', async () => {
+        const url = String(body.querySelector?.('#s1-tm-url')?.value ?? tmState.shareUrl).trim();
+        tmState.shareUrl = url;
+        tmState.scanning = true;
+        render();
+        try {
+          const res = await apiJson('/api/workspaces/code/tencent-meeting/scan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ share_url: url }),
+          });
+          const raw = Array.isArray(res.items) ? res.items : [];
+          tmState.pageTitle = String(res.page_title || '').trim();
+          tmState.items = raw.map((it, idx) => ({
+            ...it,
+            id: String(it.id || `rec-${idx + 1}`),
+            selected: true,
+            customName: sanitizeTmFilename(it.title || `Lecture ${String(idx + 1).padStart(2, '0')}`),
+          }));
+          setNote(tmState.items.length ? `已识别 ${tmState.items.length} 条录制，请按名称筛选并重命名` : '未识别到录制条目，请确认已在登录窗口完成登录并打开录制列表页', tmState.items.length ? 's1-status-ok' : 's1-status-bad');
+        } catch (err) {
+          setNote('扫描录制列表失败：' + (err.message || err), 's1-status-bad');
+        } finally {
+          tmState.scanning = false;
+          render();
+        }
+      });
+      body.querySelector?.('#s1-tm-close-btn')?.addEventListener('click', async () => {
+        tmState.closing = true;
+        render();
+        try {
+          await apiJson('/api/workspaces/code/tencent-meeting/close', { method: 'POST' });
+          tmState.sessionActive = false;
+          setNote('已关闭辅助登录窗口并清理临时会话', 's1-muted');
+        } catch (err) {
+          setNote('关闭登录窗口失败：' + (err.message || err), 's1-status-bad');
+        } finally {
+          tmState.closing = false;
+          render();
+        }
       });
       body.querySelectorAll?.('[data-toggle-path]').forEach(btn => {
         btn.addEventListener('click', () => {
@@ -1876,9 +2298,21 @@
         });
       });
       body.querySelectorAll?.('[data-asset-file]').forEach(inp => {
-        inp.addEventListener('change', () => {
-          const file = inp.files?.[0];
-          if (file) void uploadAssetFile(inp.dataset.assetFile, file);
+        inp.addEventListener('change', async () => {
+          const files = [...(inp.files || [])];
+          if (!files.length) return;
+          const kind = inp.dataset.assetFile;
+          if (files.length === 1) {
+            void uploadAssetFile(kind, files[0]);
+            return;
+          }
+          for (const file of files) {
+            await uploadAssetFile(kind, file);
+          }
+          if (kind === 'pdf' && formDraft.mode !== 'slides_only') {
+            selectedAssets.pdf = 'auto';
+            render();
+          }
         });
       });
       body.querySelector?.('#s1-ingest-open-auth')?.addEventListener('click', () => {
@@ -1897,6 +2331,94 @@
         }
         const mode = formDraft.mode || 'transcript_slides';
         const title = String(formDraft.title || '').trim();
+        if (mode === 'tencent_meeting') {
+          if (!trackId) {
+            setNote('请先选择或新建课程空间', 's1-status-bad');
+            return;
+          }
+          const saveDir = String(body.querySelector?.('#s1-tm-save-dir')?.value ?? tmState.saveDir ?? '').trim() || 'D:\\CityU';
+          tmState.saveDir = saveDir;
+          const directMediaUrl = String(body.querySelector?.('#s1-tm-direct-url')?.value ?? tmState.directMediaUrl ?? '').trim();
+          const directTitleRaw = String(body.querySelector?.('#s1-tm-direct-title')?.value ?? tmState.directTitle ?? '').trim();
+          const chosen = tmState.items.filter(it => it.selected);
+          if (!directMediaUrl && !chosen.length) {
+            setNote('请先扫描并勾选录制视频，或粘贴播放器 MP4 地址', 's1-status-bad');
+            return;
+          }
+          const reqBody = {
+            save_dir: saveDir,
+            transcript_mode: tmState.transcriptMode || 'auto_gpu',
+            enable_pass_b: Boolean(formDraft.enablePassB),
+            pdf_asset_id: selectedAssets.pdf || '',
+          };
+          if (directMediaUrl) {
+            reqBody.direct_media_url = directMediaUrl;
+            if (directTitleRaw) {
+              const cleanDirect = sanitizeTmFilename(directTitleRaw);
+              reqBody.title = cleanDirect.replace(/\.mp4$/i, '');
+              reqBody.filename = /\.mp4$/i.test(cleanDirect) ? cleanDirect : `${cleanDirect}.mp4`;
+            }
+            tmState.directMediaUrl = '';
+            const directInp = body.querySelector?.('#s1-tm-direct-url');
+            if (directInp) directInp.value = '';
+            setNote('正在解析播放器地址并下载 MP4，随后接入知识点构建流水线…', 's1-muted');
+          } else {
+            const payloadItems = chosen.map((it, idx) => {
+              const cleanTitle = sanitizeTmFilename(it.customName || it.title || `Lecture ${String(idx + 1).padStart(2, '0')}`);
+              const filename = /\.mp4$/i.test(cleanTitle) ? cleanTitle : `${cleanTitle}.mp4`;
+              return {
+                id: it.id,
+                title: cleanTitle.replace(/\.mp4$/i, ''),
+                filename,
+                share_url: it.share_url || tmState.shareUrl,
+                video_url: it.video_url || '',
+              };
+            });
+            reqBody.items = payloadItems;
+            setNote(`正在下载 ${payloadItems.length} 条腾讯会议录制并接入处理流水线…`, 's1-muted');
+          }
+          const source = sourceContext();
+          submitting = true;
+          const startButton = body.querySelector?.('#s1-ingest-start-btn');
+          if (startButton) startButton.disabled = true;
+          try {
+            const res = await apiJson(`/api/workspaces/code/tracks/${encodeURIComponent(trackId)}/tencent-meeting/import`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(reqBody),
+            });
+            if (!isCurrentSource(source)) return;
+            const results = Array.isArray(res.results) ? res.results : [];
+            const okItems = results.filter(r => r.lec_id && !r.error);
+            const failItems = results.filter(r => r.error);
+            await loadTrackData(source.trackId);
+            if (!isCurrentSource(source)) return;
+            if (okItems.length) {
+              await restoreRelevantLecture(okItems[0].lec_id);
+              if (!isCurrentSource(source)) return;
+              const warnItems = okItems.filter(r => r.warning);
+              const warnSuffix = warnItems.length ? `（提示：${warnItems[0].warning}）` : '';
+              setNote(
+                failItems.length
+                  ? `已接入 ${okItems.length} 条，${failItems.length} 条失败（${failItems[0].error}）${warnSuffix}`
+                  : `已下载并接入 ${okItems.length} 条录制到视频处理流水线${warnSuffix}`,
+                failItems.length ? 's1-status-bad' : 's1-status-ok',
+              );
+            } else {
+              setNote('未能接入任何录制：' + (failItems[0]?.error || '请检查登录态与存储目录授权'), 's1-status-bad');
+            }
+            return;
+          } catch (err) {
+            if (!isCurrentSource(source)) return;
+            setNote('腾讯会议抓取失败：' + (err.message || err), 's1-status-bad');
+            return;
+          } finally {
+            if (isCurrentSource(source)) {
+              submitting = false;
+              if (startButton) startButton.disabled = false;
+            }
+          }
+        }
         if (mode === 'youtube') {
           const ytUrl = String(body.querySelector?.('#s1-yt-url')?.value ?? formDraft.youtubeUrl ?? '').trim();
           const ytTranscript = String(body.querySelector?.('#s1-yt-transcript')?.value ?? formDraft.youtubeTranscript ?? '').trim();
@@ -2075,6 +2597,7 @@
       }
       if (!isCurrentSource(source)) return;
       root.hidden = false;
+      notifyQueueState();
       render();
       void refreshChannels();
       if (trackId && options.autoLoadQuick !== false) {
@@ -2095,6 +2618,8 @@
       stopTimers();
       closeNewTrackModal();
       if (modalEl) modalEl.hidden = true;
+      notifyQueueState();
+      if (hasAnyActiveJob()) schedulePoll(1000);
     }
 
     return {
@@ -2117,7 +2642,7 @@
       publishFramework,
       validatePageRange,
       resetFormDraft,
-      getState: () => ({ trackId, currentLecId, currentStatus, trackedCount: trackedStatuses.size, draftFramework, quickBox, slotPicker, selectedAssets, formDraft, newTrackOpen }),
+      getState: () => ({ trackId, currentLecId, currentStatus, trackedCount: trackedStatuses.size, draftFramework, publishStageId, quickBox, slotPicker, selectedAssets, formDraft, newTrackOpen }),
     };
   }
 
