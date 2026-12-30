@@ -3,7 +3,20 @@ $('#brand-menu-panel').appendChild(compareButton);
 const compareDialog=document.createElement('dialog');
 compareDialog.style.cssText='position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;overflow:auto;padding:24px;background:var(--paper);color:var(--ink);border:0;border-radius:0;font:inherit';
 document.body.appendChild(compareDialog);
+
+let compareEpoch = 0;
+let activeCompareController = null;
+function cancelActiveCompare() {
+  compareEpoch += 1;
+  if (activeCompareController) {
+    try { activeCompareController.abort(); } catch {}
+    activeCompareController = null;
+  }
+}
+compareDialog.addEventListener?.('close', cancelActiveCompare);
+
 compareButton.onclick=()=>{
+  cancelActiveCompare();
   compareDialog.replaceChildren();
   const title=document.createElement('h3');title.textContent='跨论文对照';
   const choices=document.createElement('div');choices.style.cssText='display:flex;gap:12px;flex-wrap:wrap';
@@ -14,7 +27,7 @@ compareButton.onclick=()=>{
   const status=document.createElement('p');status.setAttribute('role','status');status.textContent='选择两到三篇已解析论文，开始后自动生成中文对照并核对原文，已有结果优先读取本地记录。';
   const go=document.createElement('button');go.textContent='开始对照';
   let selectedPaths=[],hasSummary=false;
-  const close=document.createElement('button');close.textContent='← 返回单篇论文';close.onclick=()=>compareDialog.close();
+  const close=document.createElement('button');close.textContent='← 返回单篇论文';close.onclick=()=>{cancelActiveCompare();compareDialog.close();};
   const output=document.createElement('div');
   compareDialog.append(close,title,choices,status,go,output);compareDialog.showModal();
   go.onclick=async()=>{
@@ -24,15 +37,28 @@ compareButton.onclick=()=>{
     selectedPaths=paths;
     await loadComparison(refresh);
   };
-  for(const input of choices.querySelectorAll('input'))input.onchange=()=>{hasSummary=false;go.textContent='开始对照';output.replaceChildren();};
+  for(const input of choices.querySelectorAll('input'))input.onchange=()=>{cancelActiveCompare();hasSummary=false;go.disabled=false;go.textContent='开始对照';output.replaceChildren();};
   async function loadComparison(refresh=false){
+    cancelActiveCompare();
+    const myEpoch = compareEpoch;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    activeCompareController = ctrl;
     go.disabled=true;
     for(const input of choices.querySelectorAll('input'))input.disabled=true;
     status.textContent='正在整理原文、逐篇生成中文概括并自动核对，请稍候…';
     if(!refresh)output.replaceChildren();
     try {
-      const response=await fetch('/api/compare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:selectedPaths,explain:true,refresh})});
-      const data=await response.json();if(!response.ok || data.error)throw new Error(data.error || '对照失败');
+      const fetchOpts = {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({paths:selectedPaths,explain:true,refresh}),
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+      };
+      const response=await fetch('/api/compare',fetchOpts);
+      if (myEpoch !== compareEpoch || compareDialog.open === false) return;
+      const data=await response.json();
+      if (myEpoch !== compareEpoch || compareDialog.open === false) return;
+      if(!response.ok || data.error)throw new Error(data.error || '对照失败');
       status.textContent=data.note;
       if(data.meta){
         const cost=data.meta.cost;
@@ -72,9 +98,24 @@ compareButton.onclick=()=>{
             const text=document.createElement('p');text.textContent=source.text;
             const jump=document.createElement('button');jump.textContent='查看原文';
             jump.onclick=async()=>{
-              const path=data.papers[index].path;compareDialog.close();
-              if(state.path!==path){$('#pick').value=path;await run();}
-              const idx=state.paras.findIndex(p=>p.page===source.page && p.text===source.text);
+              const path=data.papers?.[index]?.path;
+              if(!path)return;
+              const pickEl=$('#pick');
+              const hasOption=Array.from(pickEl?.options || []).some(opt=>opt.value===path);
+              if(state.path!==path && !hasOption){
+                status.textContent='目标论文已不在当前列表中，请刷新文档列表后再查看。';
+                return;
+              }
+              cancelActiveCompare();
+              compareDialog.close();
+              if(state.path!==path){
+                pickEl.value=path;
+                await run();
+              }
+              if(state.path!==path || state.doc===null)return;
+              const tokenAfterOpen=state.annoToken;
+              const idx=(state.paras || []).findIndex(p=>p.page===source.page && p.text===source.text);
+              if(state.path!==path || state.annoToken!==tokenAfterOpen)return;
               if(idx>=0)await revealPara(idx);else gotoPage(source.page);
             };
             block.prepend(summary);block.append(text,jump);td.appendChild(block);
@@ -83,9 +124,15 @@ compareButton.onclick=()=>{
         });table.appendChild(tr);
       }
       output.replaceChildren(table);
-    }catch(error){status.textContent=error.message || String(error);}finally{
-      go.disabled=false;
-      for(const input of choices.querySelectorAll('input'))input.disabled=false;
+    }catch(error){
+      if (myEpoch !== compareEpoch || compareDialog.open === false || error?.name === 'AbortError') return;
+      status.textContent=error.message || String(error);
+    }finally{
+      if (myEpoch === compareEpoch) {
+        activeCompareController = null;
+        go.disabled=false;
+        for(const input of choices.querySelectorAll('input'))input.disabled=false;
+      }
     }
   }
 };

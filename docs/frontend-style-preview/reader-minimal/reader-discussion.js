@@ -1,8 +1,23 @@
 /* Document/session scoped discussions. Only an explicit send invokes AI. */
 (() => {
+  const text = (tag, value, parent) => { const el = document.createElement(tag); el.textContent = value; parent.append(el); return el; };
+  globalThis.updateAskScope = function updateAskScope() {
+    const root = document.querySelector('#ask-scope');
+    if (!root) return;
+    const p = state?.paras?.[state.sel];
+    root.replaceChildren();
+    if (!p) return;
+    text('span', `关联原文：第 ${p.page} 页 · 第 ${state.sel + 1} 段`, root);
+    text('button', '×', root).onclick = () => {
+      if (typeof clearParagraphSelection === 'function') clearParagraphSelection();
+      globalThis.updateAskScope();
+    };
+    text('button', '查看本段', root).onclick = () => {
+      if (typeof showTab === 'function') showTab('para');
+    };
+  };
   const pane = document.querySelector('#askbox');
   if (!pane) return;
-  const text = (tag, value, parent) => { const el = document.createElement(tag); el.textContent = value; parent.append(el); return el; };
   const bar = document.createElement('div'); bar.className = 'discussion-tools';
   const historyButton = text('button', '会话 ▾', bar);
   const newButton = text('button', '新讨论', bar);
@@ -251,12 +266,6 @@
     }
     if (!state.path) return original();
     return load(openId);
-  };
-  updateAskScope=function() {
-    const root=document.querySelector('#ask-scope'), p=state.paras[state.sel]; root.replaceChildren(); if(!p)return;
-    text('span',`关联原文：第 ${p.page} 页 · 第 ${state.sel+1} 段`,root);
-    text('button','×',root).onclick=()=>{clearParagraphSelection();updateAskScope();};
-    text('button','查看本段',root).onclick=()=>showTab('para');
   };
   const style = document.createElement('style');
   style.textContent = '#panel #askbox.on{display:flex;overflow:hidden}#askbox>.body{display:flex;flex-direction:column;width:100%;height:100%;min-height:0;box-sizing:border-box}#askhist{order:1;flex:1;min-height:0;overflow:auto}#ask-scope{order:2}#askq{order:3;flex-shrink:0;background:var(--paper);color:var(--ink)}#askrow{order:4;flex-shrink:0}.discussion-tools{display:flex;gap:8px;flex-wrap:wrap;position:relative}.discussion-tools [data-list]{flex-basis:100%;max-height:240px;overflow:auto}.discussion-tools [data-list]>div{display:flex;gap:5px}.discussion-tools [data-list]>div>button:first-child{flex:1;text-align:left}.discussion-message{padding:16px 0;border-bottom:1px solid var(--line,#ddd)}.discussion-message>strong{display:block;margin-bottom:12px}.discussion-message p{white-space:pre-wrap}';

@@ -1,0 +1,113 @@
+/* StudyOne Unified Design Tokens (Light / Dark / Workspace Accent / Typography / Shape) */
+:root {
+  /* Base surface & text tokens (allow dynamic theme overrides via --bg/--paper/--ink/--muted/--line) */
+  --c-bg: var(--bg, #F3F4F2);
+  --c-paper: var(--paper, #FFFFFF);
+  --c-ink: var(--ink, #1A1D1F);
+  --c-muted: var(--muted, #5B6268);
+  --c-line: var(--line, #D9DCD8);
+
+  /* Workspace brand accents */
+  --c-lit: #1F5C8A;
+  --c-book: #1F6B54;
+  --c-code: #6D478F;
+
+  /* Semantic & interactive tokens */
+  --c-on-accent: #FFFFFF;
+  --c-danger: #A63A2F;
+  --c-warning: #8F5A10;
+  --c-ok: #1F6B54;
+  --c-soft: color-mix(in srgb, var(--c-ink) 6%, var(--c-paper));
+  --c-hover: color-mix(in srgb, var(--c-ink) 11%, var(--c-paper));
+
+  /* Active workspace accent (overridden by [data-space="lit|book|code"]) */
+  --accent: var(--c-ink);
+  --on-accent: var(--c-on-accent);
+
+  /* Typography & font scale */
+  --font-sans: "Inter", "Source Han Sans SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-serif: "Source Han Serif SC", "Noto Serif SC", serif;
+  --font-mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  --fs-xs: 12px;
+  --fs-sm: 13.5px;
+  --fs-md: 15px;
+  --fs-base: var(--fs-md);
+  --fs-lg: 18px;
+  --fs-xl: 22px;
+  --fs-2xl: 28px;
+
+  /* Radii, control heights, spacing & elevation */
+  --r-s: 6px;
+  --r-m: 10px;
+  --control-h: 32px;
+  --control-h-sm: 28px;
+
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  --shadow-float: 0 12px 32px rgba(18, 22, 28, 0.14);
+}
+
+html[data-reader-dark] {
+  --c-bg: var(--bg, #14171A);
+  --c-paper: var(--paper, #1C2024);
+  --c-ink: var(--ink, #E6E8E6);
+  --c-muted: var(--muted, #98A0A6);
+  --c-line: var(--line, #2B3136);
+
+  --c-lit: #6EB3E8;
+  --c-book: #68C4A6;
+  --c-code: #C19CE6;
+
+  --c-on-accent: #14171A;
+  --c-danger: #F08378;
+  --c-warning: #E4B35E;
+  --c-ok: #68C4A6;
+  --shadow-float: 0 14px 36px rgba(0, 0, 0, 0.45);
+}
+
+[data-space="home"] {
+  --accent: var(--c-ink);
+  --on-accent: var(--c-on-accent);
+  --s1-accent: var(--accent);
+  --s1-on-accent: var(--on-accent);
+}
+
+[data-space="lit"],
+[data-space="literature"] {
+  --accent: var(--c-lit);
+  --on-accent: var(--c-on-accent);
+  --s1-accent: var(--accent);
+  --s1-on-accent: var(--on-accent);
+}
+
+[data-space="book"],
+[data-space="books"] {
+  --accent: var(--c-book);
+  --on-accent: var(--c-on-accent);
+  --s1-accent: var(--accent);
+  --s1-on-accent: var(--on-accent);
+}
+
+[data-space="code"] {
+  --accent: var(--c-code);
+  --on-accent: var(--c-on-accent);
+  --s1-accent: var(--accent);
+  --s1-on-accent: var(--on-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

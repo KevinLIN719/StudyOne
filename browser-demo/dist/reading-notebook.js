@@ -51,6 +51,28 @@ function filterNotebook(entries, kind, query, tag='') {
     (!tag || item.record.tags?.some(t=>notebookTagKey(t)===tag)) &&
     [item.text,item.detail,item.sourceText,item.record.text,item.record.latex,item.record.source?.text,...(item.record.tags||[])].some(s=>String(s || '').normalize('NFKC').toLowerCase().includes(term)));
 }
+function discussionGroupKey(record) {
+  return record?.discussion_id || record?.session_id || record?.discussion_title || ('ask-' + (record?.id || record?.q || ''));
+}
+function groupNotebookItems(items) {
+  const ordered = [];
+  const discussionByKey = new Map();
+  for (const item of items) {
+    if (item.kind === '讨论') {
+      const key = discussionGroupKey(item.record);
+      let group = discussionByKey.get(key);
+      if (!group) {
+        group = { type: 'discussion', key, turns: [] };
+        discussionByKey.set(key, group);
+        ordered.push(group);
+      }
+      group.turns.push(item);
+    } else {
+      ordered.push({ type: 'entry', item });
+    }
+  }
+  return ordered;
+}
 function clearParagraphSelection() {
   rememberNoteDraft();
   noteEditor = null;
@@ -58,16 +80,9 @@ function clearParagraphSelection() {
   document.querySelectorAll('.hit.on').forEach(el=>el.classList.remove('on'));
   $('#pbody').innerHTML = '<p class="hint">点击段落查看</p>';
 }
-function updateAskScope() {
-  const root = $('#ask-scope'), p = state.paras[state.sel];
-  root.textContent = p ? '引用第 '+p.page+' 页 · '+p.text.slice(0,55) : '';
-  if (!$('#askq').disabled) $('#askhint').textContent = '';
-  if (p) {
-    const clear = document.createElement('button');
-    clear.textContent = '取消选段';
-    clear.onclick = () => { clearParagraphSelection(); updateAskScope(); };
-    root.append(' ',clear);
-  }
+/* Canonical updateAskScope lives in reader-discussion.js; keep safe fallback before discussion mounts. */
+if (typeof globalThis.updateAskScope !== 'function') {
+  globalThis.updateAskScope = function updateAskScope() {};
 }
 function resetNotebook() {
   undoStack.length=0; $('#entry-undo').disabled=true;
@@ -107,11 +122,12 @@ function getNotebookFilterState() {
   const query = $('#notebook-query')?.value || '';
   const tag = $('#notebook-tag')?.value || '';
   const matches = filterNotebook(entries, kind, query, tag);
-  return { active: Boolean(kind || query.trim() || tag), kind, query, tag, entries, matches };
+  const groups = groupNotebookItems(matches);
+  return { active: Boolean(kind || query.trim() || tag), kind, query, tag, entries, matches, groups };
 }
 function renderNotebook() {
-  const entries=notebookEntries(state.paras,state.notes,readingBookmarkPath===state.path ? readingBookmark.bookmarks : [],state.asks,figureRecords,state.entries);
-  const selectTag=$('#notebook-tag'),tag=selectTag.value,kind=$('#notebook-kind').value,query=$('#notebook-query').value;
+  const { active, kind, tag, entries, matches, groups } = getNotebookFilterState();
+  const selectTag=$('#notebook-tag');
   const tags=notebookTags(entries);
   // Preserve an empty selection after deleting the last matching note so its
   // inline undo stays in the same filtered view.
@@ -120,32 +136,18 @@ function renderNotebook() {
   selectTag.replaceChildren(new Option('全部标签',''));
   for(const [key,{label,count}] of tags) selectTag.add(new Option('#'+label+' · '+count,key));
   selectTag.value=tag;
-  const matches=filterNotebook(entries,kind,query,tag);
   const pending=entries.filter(e=>e.kind==='待解决').length;
   $('#notebook-pending').hidden=!pending || kind==='待解决';
   $('#notebook-pending').textContent='待解决 '+pending;
-  $('#notebook-reset').hidden=!(kind||query||tag);
+  $('#notebook-reset').hidden=!active;
   const list=$('#notebook-list');
   list.replaceChildren();
   $('#notebook-status').textContent = entries.length ? (matches.length?'显示 '+matches.length+' / '+entries.length+' 条':'没有匹配的记录') :
     '暂无记录。选择原文段落写下批注，或用 PDF 左侧书签记下问题。';
 
-  // Group discussion turns into multi-level drawers by discussion session (TBD-7)
-  const renderedGroups = new Set();
-  const discussionGroups = new Map();
-  for (const item of matches) {
-    if (item.kind !== '讨论') continue;
-    const gKey = item.record.discussion_id || item.record.session_id || item.record.discussion_title || ('ask-' + (item.record.id || item.record.q));
-    if (!discussionGroups.has(gKey)) discussionGroups.set(gKey, []);
-    discussionGroups.get(gKey).push(item);
-  }
-
-  for (const item of matches) {
-    if (item.kind === '讨论') {
-      const gKey = item.record.discussion_id || item.record.session_id || item.record.discussion_title || ('ask-' + (item.record.id || item.record.q));
-      if (renderedGroups.has(gKey)) continue;
-      renderedGroups.add(gKey);
-      const turns = discussionGroups.get(gKey) || [item];
+  for (const unit of groups) {
+    if (unit.type === 'discussion') {
+      const turns = unit.turns;
       const firstRec = turns[0].record;
       const pages = [...new Set(turns.map(t => t.page).filter(Boolean))].sort((a, b) => a - b);
       const groupTitle = String(firstRec.discussion_title || firstRec.q || '讨论').trim();
@@ -180,6 +182,8 @@ function renderNotebook() {
       list.appendChild(row);
       continue;
     }
+
+    const item = unit.item;
 
     const row=document.createElement('article'), label=document.createElement('small'), text=document.createElement('p');
     const record=item.record;
