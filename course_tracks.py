@@ -59,7 +59,7 @@ def within(path, root):
 
 def protected(root):
     return [root / name for name in (
-        ".env", "settings.json", "store", "papers", "docs/tutor", "docs/learning",
+        ".env", "settings.json", "store", "papers", "private-courses", "docs/tutor", "docs/learning",
         "data/workspaces/literature", "data/workspaces/books"
     )] + ([Path("D:/Projects/LecturePipeline")] if os.name == "nt" else [])
 

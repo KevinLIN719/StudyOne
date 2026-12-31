@@ -354,12 +354,12 @@ function makeFakeDom() {
   ctx.StudyOneMascot.set('off');
   assert.equal(ctx.StudyOneMascot.isHidden(), true);
 
-  // Mascot switcher lives in layout editor only (removed from settings center & kanshan speech bar)
+  // Mascot switcher lives in layout editor only (removed from settings center & companion speech bar)
   const layoutEditorSrc = fs.readFileSync('web/reading-layout-editor.js', 'utf8');
   assert(layoutEditorSrc.includes('layout-mascot') && layoutEditorSrc.includes('StudyOneMascot.preview'));
   assert(!settingsSrc.includes('s1-pref-mascot'));
-  const kanshanSrc = fs.readFileSync('web/kanshan.js', 'utf8');
-  assert(!kanshanSrc.includes('mascot-switch'));
+  const companionSrc = fs.readFileSync('web/reading-companion.js', 'utf8');
+  assert(!companionSrc.includes('mascot-switch'));
   // Bookmarks use clean standard SVG tabs without mascot image overlay
   const bmSrc = fs.readFileSync('web/reading-bookmark.js', 'utf8');
   assert(!bmSrc.includes('bookmark.png') && !bmSrc.includes('bookmark-peek.png'));

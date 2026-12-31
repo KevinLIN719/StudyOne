@@ -2,13 +2,13 @@
 (function(global){
   'use strict';
   const names={sum:'概览',route:'路线',para:'本段',figure:'图表',ask:'讨论',notes:'笔记'};
-  const extras={terms:'术语表',zhihu:'知乎拓展',kanshan:'伴读助手',box:'框选按钮',rerun:'重算按钮',translate:'即时翻译'};
+  const extras={terms:'术语表',zhihu:'知乎拓展',companion:'伴读助手',box:'框选按钮',rerun:'重算按钮',translate:'即时翻译'};
   const ids=Object.keys(names);
   const presets=[
     {name:'标准阅读',left:[],right:ids,off:[],width:[330,460]},
-    {name:'文献速览',left:[],right:['sum','route','notes'],off:['box','rerun','kanshan'],width:[330,380]},
+    {name:'文献速览',left:[],right:['sum','route','notes'],off:['box','rerun','companion'],width:[330,380]},
     {name:'精读批注',left:['notes','route'],right:['para','ask','figure','sum'],off:['rerun'],width:[330,400]},
-    {name:'实验复现',left:['route','sum'],right:['figure','notes','ask','para'],off:['zhihu','kanshan'],width:[340,420]}
+    {name:'实验复现',left:['route','sum'],right:['figure','notes','ask','para'],off:['zhihu','companion'],width:[340,420]}
   ];
   const key='paperprism.reader.layout.v1';
   const themes={white:['经典白','#ffffff'],gray:['柔和灰','#f2f3f5'],warm:['暖白纸','#f5f0e6'],
@@ -40,8 +40,10 @@
       const w=source.width?.[i];
       return widthValue(w,fallback);
     });
+    // Normalize legacy identifiers for both the current layout and saved layouts.
+    const off=Array.isArray(source.off)?source.off.map(id=>id==='kanshan'?'companion':id):[];
     return {left,right,width,appearance:appearance(source.appearance),
-      off:Object.keys(extras).filter(k=>Array.isArray(source.off)&&source.off.includes(k))};
+      off:Object.keys(extras).filter(k=>off.includes(k))};
   }
   function hidden(layout){
     return ids.filter(id=>!layout.left.includes(id)&&!layout.right.includes(id));

@@ -40,7 +40,7 @@ function setFigureMode(on) {
   $('#figure-toggle').textContent = on ? '取消框选' : '区域解读';
   if (typeof paintReadAlongLinks === 'function') paintReadAlongLinks();
   if (on && typeof closeReadAlong === 'function') closeReadAlong();
-  if (typeof syncKanshan === 'function') syncKanshan();
+  if (typeof syncReadingCompanion === 'function') syncReadingCompanion();
 }
 function clearFigure() {
   setFigureMode(false);

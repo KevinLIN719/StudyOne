@@ -38,11 +38,9 @@ nul
 /*.md
 !/README.md
 docs/archive/
-/docs/刘看山阅读助手计划书.md
-/docs/跨页表格批量测试计划_看山工作台.md
+/private-courses/
 /docs/learning/
 /docs/tutor/
-/docs/reading-workflow-audit.md
 
 # Local test artifacts and external assets
 /test-results/
@@ -57,13 +55,11 @@ docs/archive/
 !demo_papers/
 !demo_papers/*.pdf
 !browser-demo/dist/*.pdf
-!/docs/frontend-style-preview/reader-minimal/*.pdf
+!/assets/frontend-style-preview/reader-minimal/*.pdf
 
 # Local maintenance records and preview captures
-/docs/维护计划.md
-/docs/PDF图表适配与验收.md
-/docs/frontend-style-preview/previews/*
-!/docs/frontend-style-preview/previews/warm.png
-!/docs/frontend-style-preview/previews/minimal.png
-!/docs/frontend-style-preview/previews/clean.png
-!/docs/frontend-style-preview/previews/dark.png
+/assets/frontend-style-preview/previews/*
+!/assets/frontend-style-preview/previews/warm.png
+!/assets/frontend-style-preview/previews/minimal.png
+!/assets/frontend-style-preview/previews/clean.png
+!/assets/frontend-style-preview/previews/dark.png

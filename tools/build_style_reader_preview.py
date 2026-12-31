@@ -6,7 +6,7 @@ from package_browser_demo import package
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PREVIEW = ROOT / 'docs' / 'frontend-style-preview'
+PREVIEW = ROOT / 'assets' / 'frontend-style-preview'
 
 
 def main():

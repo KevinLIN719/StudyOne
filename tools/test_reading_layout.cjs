@@ -36,3 +36,19 @@ for(const preset of core.presets){
   }
 }
 console.log('PASS workspace layout presets, normalization, move invariants, persistence and folded tabs');
+
+// Older current and favorite layouts must preserve the companion hidden preference.
+const legacy=core.decode(JSON.stringify({
+  current:{...detail,off:['kanshan','rerun']},
+  saved:[{name:'legacy favorite',layout:{...quick,off:['zhihu','kanshan','companion','unknown']}}]
+}));
+assert.deepEqual(legacy.current.off,['companion','rerun']);
+assert.deepEqual(legacy.saved[0].layout.off,['zhihu','companion']);
+assert.deepEqual(core.decode(JSON.stringify(legacy)),legacy,'normalized persistence remains stable');
+assert.deepEqual(core.clean({...standard,off:['companion']}).off,['companion']);
+assert.deepEqual(core.clean({...standard,off:[]}).off,[],'visible companion stays visible');
+assert.deepEqual(core.clean({...standard,off:'kanshan'}).off,[],'invalid legacy shape is ignored');
+for(const preset of [core.presets[1],core.presets[3]]){
+  assert(core.clean(preset).off.includes('companion'),'companion stays hidden in quick/experiment presets');
+}
+console.log('PASS legacy current/favorite companion visibility and normalized persistence');

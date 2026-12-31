@@ -1061,7 +1061,7 @@
         state.currentCourse = '';
         renderCourseHeader();
         mediaStage?.destroy?.();
-        setStatus('s1-code-status', isCourseTrack() ? '' : '未在 docs/tutor/modules/ 发现课程模块。');
+        setStatus('s1-code-status', isCourseTrack() ? '' : '未在 private-courses/tutor/modules/ 发现课程模块。');
       }
     }
 
@@ -2413,7 +2413,7 @@
       } else {
         setStatus('s1-code-status', isCourseTrack()
           ? ''
-          : '未在 docs/tutor/modules/ 发现课程模块。', isCourseTrack() ? 's1-muted' : 's1-status-bad');
+          : '未在 private-courses/tutor/modules/ 发现课程模块。', isCourseTrack() ? 's1-muted' : 's1-status-bad');
       }
       return catalog;
     }

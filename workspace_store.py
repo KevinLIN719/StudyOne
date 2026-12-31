@@ -806,6 +806,6 @@ def backup_audit(root):
             dict(path="data/workspaces/", contains="Document originals, course uploads/snapshots and staged deletions", present=(root / "data/workspaces").is_dir()),
             dict(path="papers/", contains="Legacy PDFs and same-volume staged deletions", present=(root / "papers").is_dir())],
         separate_items=["External authorized course files: back up separately and reauthorize/verify identities after restore",
-                        "Browser localStorage drafts and reading position", ".env and private docs/tutor/ if used"],
+                        "Browser localStorage drafts and reading position", ".env and private private-courses/tutor/ if used"],
         checked_counts=counts, missing_items=missing, external_issues=external,
         diagnostic_errors=errors, recovery=recovery)

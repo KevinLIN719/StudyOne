@@ -49,12 +49,12 @@ globalThis.readerLayout=(()=>{
         (useSecondary?secondary.firstChild:tabs).append(button);
         const pane=document.getElementById(PANE_OF[id]);
         const target=useSecondary?secondary:panel;
-        const anchor=useSecondary?null:(panel.querySelector('#s1-translate-dock, #kanshan-dock, #layout-secondary')||secondary);
+        const anchor=useSecondary?null:(panel.querySelector('#s1-translate-dock, #companion-dock, #layout-secondary')||secondary);
         if(pane.parentNode!==target)target.insertBefore(pane,anchor);
       }
     }
     const trDock=panel.querySelector('#s1-translate-dock');
-    const kDock=panel.querySelector('#kanshan-dock');
+    const kDock=panel.querySelector('#companion-dock');
     if(trDock&&trDock.parentNode===panel)panel.insertBefore(trDock,secondary);
     if(kDock&&kDock.parentNode===panel)panel.insertBefore(kDock,secondary);
     for(const [id,button] of buttons)button.hidden=!visible(id);

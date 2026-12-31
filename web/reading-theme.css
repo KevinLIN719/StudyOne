@@ -82,7 +82,7 @@ html[data-reader-theme] {
   & #s1-tr-input:focus {background:var(--paper)!important;color:var(--ink)!important;border-color:var(--accent)!important}
   & :is(input,textarea)::placeholder {color:var(--muted);opacity:1}
   & :is(#bar,#panel,#reading-search,#readalong-card,#reading-resume-prompt,dialog,#bookmark-popup)
-    button:not([class*="mk-"],#bookmark-colors button,.page-index-target,#kanshan-handle,.book-entry) {
+    button:not([class*="mk-"],#bookmark-colors button,.page-index-target,#companion-handle,.book-entry) {
     background:var(--button-soft)!important;color:var(--button-ink)!important;border-color:var(--line)!important
   }
   & #bar button:not(#go,#figure-toggle[aria-pressed=true]) {
@@ -107,7 +107,7 @@ html[data-reader-theme] {
   & #panel :is(#tabs,#layout-secondary-tabs) button.tab.on {
     color:var(--accent)!important;box-shadow:inset 0 -2px var(--accent)
   }
-  & :is(#bar,#panel,#reading-search,dialog) button:hover:not(:disabled,[class*="mk-"],#kanshan-handle,.book-entry){
+  & :is(#bar,#panel,#reading-search,dialog) button:hover:not(:disabled,[class*="mk-"],#companion-handle,.book-entry){
     background:var(--button-hover)!important;color:var(--ink)!important;border-color:var(--accent)!important
   }
   & #layout-dialog button[aria-pressed=true] {border-color:var(--accent)!important;box-shadow:inset 0 0 0 1px var(--accent)}

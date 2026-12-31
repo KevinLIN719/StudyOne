@@ -196,7 +196,7 @@ _ACTIVE_START_TASKS = {}
 
 def courses():
     result = {}
-    for file in sorted((ROOT / "docs/tutor/modules").glob("*/*.md")):
+    for file in sorted((ROOT / "private-courses/tutor/modules").glob("*/*.md")):
         name = file.parent.name + "/" + file.stem
         try:
             lines = _course_path(name).read_text(encoding="utf-8-sig").splitlines()
@@ -233,7 +233,7 @@ def sources():
 
 def lesson():
     return dict(courses=courses(), sources=sources(),
-                roadmap=(ROOT / "docs/learning/LEARNING_PATH.md").read_text(encoding="utf8"),
+                roadmap=(ROOT / "private-courses/learning/LEARNING_PATH.md").read_text(encoding="utf8"),
                 provider=llm.config()["model"])
 
 
@@ -270,7 +270,7 @@ def coach(payload, delta):
 def _course_path(course):
     if not isinstance(course, str) or not re.fullmatch(r"[\w-]+/[\w-]+", course):
         raise ValueError("课程编号无效")
-    base = (ROOT / "docs/tutor/modules").resolve()
+    base = (ROOT / "private-courses/tutor/modules").resolve()
     path = (base / (course + ".md")).resolve()
     if not base.is_relative_to(ROOT.resolve()) or not path.is_relative_to(base) or not path.is_file():
         raise ValueError("课程不存在")
@@ -292,7 +292,7 @@ def _parse_refs_from_text(text):
 
 def learning_resources():
     result = {}
-    base = (ROOT / "docs" / "learning").resolve()
+    base = (ROOT / "private-courses" / "learning").resolve()
     if not base.is_relative_to(ROOT.resolve()):
         raise ValueError("学习资源路径越界")
     for name in ("LEARNING_PATH.md", "TECH_TREE.md", "SKILL_MATRIX.md"):
@@ -716,7 +716,7 @@ def _course_to_node_id(course_id):
 def _resolve_course_spec(context, course_id):
     if not isinstance(course_id, str) or not course_id:
         raise ValueError("课程编号无效")
-    # 1. Original docs/tutor/modules/*/*.md course
+    # 1. Original private-courses/tutor/modules/*/*.md course
     if re.fullmatch(r"[\w-]+/[\w-]+", course_id) and not course_id.startswith(("node/", "custom/")):
         path = _course_path(course_id)
         lines = path.read_text(encoding="utf-8-sig").splitlines()
@@ -1378,7 +1378,7 @@ def _build_tutor_system_prompt(context, prior, mode="chat"):
         except ValueError:
             continue
 
-    role_path = (ROOT / "docs/tutor/ROLE.md").resolve()
+    role_path = (ROOT / "private-courses/tutor/ROLE.md").resolve()
     if not role_path.is_relative_to(ROOT.resolve()):
         raise ValueError("课程规则路径越界")
     role = role_path.read_text(encoding="utf-8")
@@ -1702,7 +1702,7 @@ def export_markdown(row):
         ("实际获得的帮助及独立程度", {"帮助选项": choices, "独立程度": "提示后完成" if choices else "独立推进中"}),
         ("待回答的问题、上轮可选帮助及顺序", [row["next_question"], row["help_menu"]]),
         ("下一步与独立验收条件", "—"),
-        ("能力等级、证据与同步状态", "已落盘于 store/workspaces/code/progress.json（docs/tutor 原件只读）"),
+        ("能力等级、证据与同步状态", "已落盘于 store/workspaces/code/progress.json（private-courses/tutor 原件只读）"),
     ]
     return "\n".join([f"# {row['course_id']} · {row['topic_id']}", "", "|字段|内容|", "|---|---|",
                       *(f"|{key}|{cell(value)}|" for key, value in fields),

@@ -104,6 +104,12 @@ class Phase2A(unittest.TestCase):
         return manager.status(self.track, "lecture-a")
 
     def test_roots_and_asset_identity(self):
+        private = self.context.root / "private-courses"
+        for folder in ("tutor", "learning"):
+            (private / folder).mkdir(parents=True)
+        for path in (private, private / "tutor", private / "learning"):
+            with self.subTest(path=path), self.assertRaisesRegex(media.CourseError, "受保护路径"):
+                media.validate_roots([str(path)], self.context.root)
         for bad in ("\\\\server\\share", "\\\\?\\D:\\temp", str(self.source) + ":stream",
                     str(self.context.state), str(self.base)):
             with self.subTest(bad=bad), self.assertRaises(media.CourseError):

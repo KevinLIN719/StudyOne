@@ -20,6 +20,9 @@ tools/
 KanShan/
 _relay/
 docs/
+private-courses/
+assets/frontend-style-preview/
+assets/mascots/
 __pycache__/
 *.pyc
 .ruff_cache/

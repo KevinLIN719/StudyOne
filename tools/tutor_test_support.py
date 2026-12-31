@@ -16,13 +16,13 @@ def tutor_fixture(root):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
     files = {
-        "docs/tutor/modules/D1/main.md": "# D1 fixture\n| 状态 | 测试 |\n",
-        "docs/tutor/ROLE.md": "Synthetic test tutor: explain source and ask one question.\n",
-        "docs/learning/LEARNING_PATH.md": "# Synthetic learning path\n",
-        "docs/learning/SKILL_MATRIX.md": "# Synthetic baseline (unassessed)\n",
+        "private-courses/tutor/modules/D1/main.md": "# D1 fixture\n| 状态 | 测试 |\n",
+        "private-courses/tutor/ROLE.md": "Synthetic test tutor: explain source and ask one question.\n",
+        "private-courses/learning/LEARNING_PATH.md": "# Synthetic learning path\n",
+        "private-courses/learning/SKILL_MATRIX.md": "# Synthetic baseline (unassessed)\n",
     }
     ids = sorted({n for s in study._DEFAULT_ROADMAP["stages"] for n in s["node_ids"]})
-    files["docs/learning/TECH_TREE.md"] = "## 计算机基础\n" + "\n".join(
+    files["private-courses/learning/TECH_TREE.md"] = "## 计算机基础\n" + "\n".join(
         f"### {nid} · Fixture {nid}\nTest concept.\n- 代码 store.py:1-5\n"
         for nid in ids)
     for name, text in files.items():

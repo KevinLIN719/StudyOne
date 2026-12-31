@@ -40,7 +40,7 @@ function setSidebarCollapsed(collapsed) {
   const restoreCenter=typeof preserveReaderCenter==='function'?preserveReaderCenter():null;
   document.body.classList.toggle('sidebar-collapsed',collapsed);
   document.getElementById('panel').hidden = collapsed;
-  resetKanshanDrag();
+  resetReadingCompanionDrag();
   positionSidebarToggle();
   sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
   if (collapsed) closeReadAlong();

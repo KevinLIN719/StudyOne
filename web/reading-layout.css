@@ -1,7 +1,7 @@
 body #bar #layout-open {display:inline-flex;align-items:center;gap:6px;border:1px solid #999;color:#171717;background:white;padding:5px 9px}
 #layout-more {max-width:108px;font-size:12px}
 #panel .tab[hidden],#layout-secondary,body.workspace-empty #panel,body.workspace-empty #sidebar-toggle,
-.layout-no-terms #terms,.layout-no-zhihu #zh-drawer,.layout-no-kanshan #kanshan-dock,
+.layout-no-terms #terms,.layout-no-zhihu #zh-drawer,.layout-no-companion #companion-dock,
 body.layout-no-box #bar #figure-toggle,body.layout-no-rerun #bar #forget {display:none}
 @media(min-width:1251px){
   body #panel {width:var(--rail-right,460px)}

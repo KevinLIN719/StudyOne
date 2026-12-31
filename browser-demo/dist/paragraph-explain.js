@@ -122,7 +122,7 @@ function renderLayeredExplanation(idx) {
     const draftBox = document.createElement('p');
     draftBox.hidden = true;
     content.replaceChildren(statusLine, draftBox);
-    if (typeof setKanshanExplanationStatus === 'function') setKanshanExplanationStatus('loading');
+    if (typeof setReadingCompanionExplanationStatus === 'function') setReadingCompanionExplanationStatus('loading');
     let rawDraft = '';
     try {
       const data = await requestParagraphExplanation(path, idx, token, {
@@ -170,11 +170,11 @@ function renderLayeredExplanation(idx) {
       const sourcePara = state.paras[idx] ? { ...state.paras[idx], idx } : null;
       if (typeof addClipButton === 'function') addClipButton(content, '分层讲解', clipParts.join('\n\n'), sourcePara);
       loaded = true;
-      if (typeof setKanshanExplanationStatus === 'function') setKanshanExplanationStatus('ready');
+      if (typeof setReadingCompanionExplanationStatus === 'function') setReadingCompanionExplanationStatus('ready');
     } catch (error) {
       if (path === state.path && token === state.annoToken && root.isConnected && state.sel === idx) {
         content.textContent = '讲解未完成：' + error.message + '。折叠后重新展开可重试。';
-        if (typeof setKanshanExplanationStatus === 'function') setKanshanExplanationStatus('error');
+        if (typeof setReadingCompanionExplanationStatus === 'function') setReadingCompanionExplanationStatus('error');
       }
     } finally { pending = false; }
   });

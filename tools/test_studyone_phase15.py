@@ -75,9 +75,9 @@ class Phase15Tests(unittest.TestCase):
         self.fail(f"task {task_id} timed out")
 
     def test_d1_checkpoint_start_dedup_progress_and_readonly_originals(self):
-        d1_file = self.tutor_root / "docs/tutor/modules/D1/main.md"
-        tree_file = self.tutor_root / "docs/learning/TECH_TREE.md"
-        matrix_file = self.tutor_root / "docs/learning/SKILL_MATRIX.md"
+        d1_file = self.tutor_root / "private-courses/tutor/modules/D1/main.md"
+        tree_file = self.tutor_root / "private-courses/learning/TECH_TREE.md"
+        matrix_file = self.tutor_root / "private-courses/learning/SKILL_MATRIX.md"
         before_hashes = {
             p: sha256(p.read_bytes()).hexdigest() for p in (d1_file, tree_file, matrix_file)
         }

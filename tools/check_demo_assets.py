@@ -23,7 +23,7 @@ class References(HTMLParser):
 
 def main():
     count = 0
-    for directory in ('browser-demo/dist','docs/frontend-style-preview'):
+    for directory in ('browser-demo/dist','assets/frontend-style-preview'):
         for path in (ROOT/directory).rglob('*.html'):
             parser = References()
             parser.feed(path.read_text(encoding='utf-8'))
@@ -39,7 +39,7 @@ def main():
                 if not resource.is_relative_to(ROOT) or not resource.exists():
                     raise SystemExit(f'Missing resource: {path.relative_to(ROOT)} -> {link}')
                 count += 1
-    for directory in ('browser-demo/dist','docs/frontend-style-preview/reader-minimal'):
+    for directory in ('browser-demo/dist','assets/frontend-style-preview/reader-minimal'):
         base = ROOT/directory
         entries = json.loads((base/'catalog.json').read_text(encoding='utf-8'))
         for entry in entries:

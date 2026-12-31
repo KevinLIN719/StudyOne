@@ -41,4 +41,4 @@ jobs:
       - name: Rebuild offline demo without private inputs
         run: python tools/build_style_reader_preview.py
       - name: Check generated demo is current
-        run: git diff --exit-code -- browser-demo/dist docs/frontend-style-preview/minimal.html docs/frontend-style-preview/reader-minimal
+        run: git diff --exit-code -- browser-demo/dist assets/frontend-style-preview/minimal.html assets/frontend-style-preview/reader-minimal
